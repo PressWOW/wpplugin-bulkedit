@@ -1,0 +1,21 @@
+parameters:
+	tmpDir: .phpstan-cache
+	level: 6
+	phpVersion: 80500
+	treatPhpDocTypesAsCertain: false
+	paths:
+		- presswow-bulkedit.php
+		- src
+	scanFiles:
+		- qa/phpstan-stubs/plugin-constants.stub
+		- qa/phpstan-stubs/presswow-multilanguage.stub
+		- qa/phpstan-stubs/polylang.stub
+		- vendor/php-stubs/wordpress-stubs/wordpress-stubs.php
+	excludePaths:
+		analyse:
+			- vendor
+			- node_modules (?)
+			- build (?)
+			- bin
+			- .worktrees (?)
+			- .claude/worktrees (?)

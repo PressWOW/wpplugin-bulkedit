@@ -1,0 +1,11 @@
+<?php
+
+/** @return mixed */
+function pwmlang_get_languages( bool $active_only = true ) {}
+
+/** @return mixed */
+function pwmlang_get_post_translations( int $post_id ) {}
+
+function pwmlang_with_language( string $language, callable $callback ): mixed {}
+
+function pwmlang_with_all_languages( callable $callback ): mixed {}

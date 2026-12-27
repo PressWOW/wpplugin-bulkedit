@@ -1,0 +1,7 @@
+<?php
+
+define( 'PWBULK_VERSION', '2.4.0' );
+define( 'PWBULK_FILE', __FILE__ );
+define( 'PWBULK_PATH', __DIR__ . '/../' );
+define( 'PWBULK_URL', 'https://example.com/wp-content/plugins/presswow-bulkedit/' );
+define( 'PWBULK_BASENAME', 'presswow-bulkedit/presswow-bulkedit.php' );

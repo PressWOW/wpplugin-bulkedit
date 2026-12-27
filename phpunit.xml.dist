@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit bootstrap="tests/bootstrap.php" colors="true">
+	<testsuites>
+		<testsuite name="PressWOW Bulk Edit Integration">
+			<directory>tests/phpunit</directory>
+		</testsuite>
+		<testsuite name="PressWOW Bulk Edit Unit">
+			<directory suffix="Test.php">qa/phpunittests/Unit</directory>
+		</testsuite>
+	</testsuites>
+	<coverage>
+		<include>
+			<file>presswow-bulkedit.php</file>
+			<directory suffix=".php">src</directory>
+		</include>
+		<exclude>
+			<directory>vendor</directory>
+			<directory>tests</directory>
+			<directory>qa</directory>
+			<directory>bin</directory>
+		</exclude>
+	</coverage>
+	<php>
+		<env name="WP_PHPUNIT__TABLE_PREFIX" value="wptests_"/>
+	</php>
+</phpunit>
