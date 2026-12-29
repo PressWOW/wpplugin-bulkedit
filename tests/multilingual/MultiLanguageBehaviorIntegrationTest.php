@@ -1,57 +1,114 @@
 <?php
-/** PressWOW Multi-Language implementation of the shared behavior contract. */
+/**
+ * Integration tests for PressWOW Multi-Language provider behavior.
+ *
+ * @package PressWOW\BulkEdit\Tests
+ */
 
 declare( strict_types=1 );
 
 namespace PressWOW\BulkEdit\Tests\Integration;
 
+use PressWOW\BulkEdit\Admin\Editor_Page;
+use PressWOW\BulkEdit\Admin\Editor_Query;
+use PressWOW\BulkEdit\Plugin;
+use PressWOW\BulkEdit\Services\Field_Registry;
+use PressWOW\BulkEdit\Services\Language_Source;
 use PressWOW\BulkEdit\Services\MultiLanguage_Language_Source;
 use WP_Query;
 use WP_REST_Request;
+use WP_UnitTestCase;
 
-require_once __DIR__ . '/ProviderBehaviorTestCase.php';
-
-final class MultiLanguageBehaviorIntegrationTest extends ProviderBehaviorTestCase {
+final class MultiLanguageBehaviorIntegrationTest extends WP_UnitTestCase {
 	private static bool $rest_routes_registered = false;
 
-	protected function configure_linked_provider(): void {
-		$this->register_rest_routes();
+	public function set_up(): void {
+		parent::set_up();
+
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		set_current_screen( 'tools_page_pwbulk-editor' );
+
+		if ( ! self::$rest_routes_registered ) {
+			do_action( 'rest_api_init', rest_get_server() );
+			self::$rest_routes_registered = true;
+		}
+
 		$this->add_language( 'en', 'English', 0 );
 		$this->add_language( 'de', 'Deutsch', 1 );
 		$this->set_default_language( 'en' );
 		$this->set_mode( 'linked' );
+
 		self::assertInstanceOf( MultiLanguage_Language_Source::class, $this->source() );
-		self::assertFalse( function_exists( 'pll_languages_list' ) );
 	}
 
-	protected function reset_provider(): void {
+	public function tear_down(): void {
 		wp_cache_flush();
+		wp_set_current_user( 0 );
+		set_current_screen( 'front' );
+
+		parent::tear_down();
 	}
 
-	protected function assign_language( int $post_id, string $language ): void {
-		if ( 'integrated' === pwmlang_get_post_type_mode( 'page' ) ) {
-			clean_post_cache( $post_id );
-			return;
-		}
+	public function test_selected_language_returns_only_matching_records_and_renders_language_dropdown(): void {
+		$english = $this->page( 'English', 'en' );
+		$german  = $this->page( 'German', 'de' );
 
-		self::assertTrue( pwmlang_set_post_language( $post_id, $language ) );
+		$query = $this->query( 'de', '' );
+		$ids   = wp_list_pluck( $query->posts, 'ID' );
+
+		self::assertContains( $german, $ids );
+		self::assertNotContains( $english, $ids );
+
+		$html = ( new Editor_Page( new Field_Registry(), new Editor_Query( $this->source() ) ) )
+			->get_refreshed_filter_form_html( 'page', '', 'de' );
+		self::assertStringContainsString( 'name="pwbulk_lang"', $html );
+		self::assertStringContainsString( 'value="en"', $html );
+		self::assertMatchesRegularExpression( '/<option[^>]*value="de"[^>]*selected/', $html );
 	}
 
-	protected function link_posts( int $english, int $german ): void {
-		$response = $this->rest_mutation(
-			'/pwmlang/v1/translations/post/' . $english . '/link',
-			array(
-				'target_id' => $german,
-				'language'  => 'de',
-			)
-		);
+	public function test_authorized_all_languages_returns_every_linked_record(): void {
+		$english = $this->page( 'English', 'en' );
+		$german  = $this->page( 'German', 'de' );
 
-		self::assertSame( 200, $response['status'], wp_json_encode( $response['data'] ) );
-		self::assertSame( $german, pwmlang_get_post_translation( $english, 'de' ) );
+		$query = $this->query( 'all', '' );
+
+		self::assertSameSets( array( $english, $german ), wp_list_pluck( $query->posts, 'ID' ) );
 	}
 
-	protected function assert_selected_query_context( WP_Query $query, string $language ): void {
-		self::assertSame( $language, $query->get( '_pwmlang_language' ) );
+	public function test_linked_parent_expands_to_translated_parent_records(): void {
+		$english_parent = $this->page( 'English parent', 'en' );
+		$german_parent  = $this->page( 'German parent', 'de' );
+		$this->link_posts( $english_parent, $german_parent );
+
+		$english_child = $this->page( 'English child', 'en', $english_parent );
+		$german_child  = $this->page( 'German child', 'de', $german_parent );
+
+		$query = $this->query( 'de', (string) $english_parent );
+		$ids   = wp_list_pluck( $query->posts, 'ID' );
+
+		self::assertContains( $german_child, $ids );
+		self::assertNotContains( $english_child, $ids );
+		self::assertSameSets( array( $english_parent, $german_parent ), $query->query['post_parent__in'] );
+	}
+
+	public function test_ungrouped_record_stays_single_under_selected_language(): void {
+		$post_id = $this->page( 'Single record', 'de' );
+
+		$query = $this->query( 'de', '' );
+
+		self::assertSame( array( $post_id ), wp_list_pluck( $query->posts, 'ID' ) );
+		self::assertSame( array( $post_id ), $this->source()->get_post_translation_ids( $post_id ) );
+	}
+
+	public function test_unauthorized_all_language_query_returns_zero_records(): void {
+		$this->page( 'English', 'en' );
+		$this->page( 'German', 'de' );
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'subscriber' ) ) );
+
+		$query = $this->query( 'all', '' );
+
+		self::assertSame( array(), $query->posts );
+		self::assertSame( array( 0 ), $query->query['post__in'] );
 	}
 
 	public function test_integrated_mode_keeps_one_record_inside_explicit_language_context(): void {
@@ -95,6 +152,57 @@ final class MultiLanguageBehaviorIntegrationTest extends ProviderBehaviorTestCas
 		self::assertSame( array( $post_id ), $this->source()->get_post_translation_ids( $post_id ) );
 	}
 
+	private function source(): Language_Source {
+		return Plugin::create_language_source();
+	}
+
+	private function page( string $title, string $language, int $parent = 0 ): int {
+		$post_id = self::factory()->post->create(
+			array(
+				'post_type'   => 'page',
+				'post_status' => 'publish',
+				'post_title'  => $title,
+			)
+		);
+
+		if ( 'integrated' === pwmlang_get_post_type_mode( 'page' ) ) {
+			clean_post_cache( $post_id );
+		} else {
+			self::assertTrue( pwmlang_set_post_language( $post_id, $language ) );
+		}
+
+		if ( 0 < $parent ) {
+			$updated = wp_update_post(
+				array(
+					'ID'          => $post_id,
+					'post_parent' => $parent,
+				),
+				true
+			);
+			self::assertNotWPError( $updated );
+			self::assertSame( $post_id, $updated );
+		}
+
+		return $post_id;
+	}
+
+	private function query( string $language, string $parent ): WP_Query {
+		return ( new Editor_Query( $this->source() ) )->query_posts( 'page', array(), '', '', '', '', $language, $parent, 1, 100 );
+	}
+
+	private function link_posts( int $english, int $german ): void {
+		$response = $this->rest_mutation(
+			'/pwmlang/v1/translations/post/' . $english . '/link',
+			array(
+				'target_id' => $german,
+				'language'  => 'de',
+			)
+		);
+
+		self::assertSame( 200, $response['status'], wp_json_encode( $response['data'] ) );
+		self::assertSame( $german, pwmlang_get_post_translation( $english, 'de' ) );
+	}
+
 	private function set_mode( string $mode ): void {
 		$response = $this->rest_mutation(
 			'/pwmlang/v1/settings',
@@ -102,7 +210,7 @@ final class MultiLanguageBehaviorIntegrationTest extends ProviderBehaviorTestCas
 				'action'      => 'set_post_type_mode',
 				'object_type' => 'page',
 				'mode'        => $mode,
-			),
+			)
 		);
 
 		self::assertSame( 200, $response['status'], wp_json_encode( $response['data'] ) );
@@ -141,15 +249,6 @@ final class MultiLanguageBehaviorIntegrationTest extends ProviderBehaviorTestCas
 
 		self::assertSame( 200, $response['status'], wp_json_encode( $response['data'] ) );
 		self::assertSame( $code, $response['data']['default_language'] );
-	}
-
-	private function register_rest_routes(): void {
-		if ( self::$rest_routes_registered ) {
-			return;
-		}
-
-		do_action( 'rest_api_init', rest_get_server() );
-		self::$rest_routes_registered = true;
 	}
 
 	/**

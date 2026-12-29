@@ -15,35 +15,37 @@ use WP_UnitTestCase;
 final class FieldRegistryIntegrationTest extends WP_UnitTestCase {
 	private Field_Registry $registry;
 
-	protected function setUp(): void {
-		parent::setUp();
+	public function set_up(): void {
+		parent::set_up();
 
 		$this->registry = new Field_Registry();
 	}
 
-	public function test_default_post_fields_and_visible_taxonomies_are_registered(): void {
-		$category_id = self::factory()->category->create(
-			array(
-				'name' => 'Bulk Category',
-				'slug' => 'bulk-category',
-			)
-		);
-		self::assertIsInt( $category_id );
+	public function tear_down(): void {
+		if ( taxonomy_exists( 'pwbulk_hidden_tax' ) ) {
+			unregister_taxonomy( 'pwbulk_hidden_tax' );
+		}
 
-		$fields = $this->registry->get_fields( 'post' );
-		$keys   = array_column( $fields, 'key' );
+		parent::tear_down();
+	}
 
-		self::assertContains( 'post_title', $keys );
-		self::assertContains( 'post_excerpt', $keys );
-		self::assertContains( 'post_status', $keys );
-		self::assertContains( 'category', $keys );
-		self::assertContains( 'post_tag', $keys );
+	public function test_default_post_fields_visible_taxonomies_and_fse_exclusions(): void {
+		$keys = array_column( $this->registry->get_fields( 'post' ), 'key' );
+
+		foreach ( array( 'post_title', 'post_excerpt', 'post_status', 'category', 'post_tag' ) as $expected_key ) {
+			self::assertContains( $expected_key, $keys );
+		}
 
 		$category = $this->registry->get_field( 'post', 'category', 'taxonomy' );
-
 		self::assertIsArray( $category );
 		self::assertSame( 'taxonomy_hierarchical', $category['type'] );
 		self::assertTrue( $category['default'] );
+
+		$supported = Field_Registry::get_supported_post_type_names();
+		foreach ( array( 'wp_block', 'wp_navigation', 'wp_template', 'wp_template_part', 'wp_font_family', 'wp_font_face' ) as $excluded ) {
+			self::assertArrayNotHasKey( $excluded, $supported );
+			self::assertFalse( Field_Registry::is_supported_post_type( $excluded ) );
+		}
 	}
 
 	public function test_custom_field_filter_supports_post_type_scoping(): void {
@@ -65,6 +67,15 @@ final class FieldRegistryIntegrationTest extends WP_UnitTestCase {
 				'exclude_post_types' => array( 'page' ),
 			);
 			$fields[] = array(
+				'name'               => 'Allowlist Wins',
+				'key'                => '_allowlist_wins',
+				'type'               => 'text',
+				'field_type'         => 'meta',
+				'default'            => true,
+				'post_types'         => array( 'post' ),
+				'exclude_post_types' => array( 'post' ),
+			);
+			$fields[] = array(
 				'name'       => 'Current Type',
 				'key'        => '_current_type',
 				'type'       => 'text',
@@ -83,9 +94,11 @@ final class FieldRegistryIntegrationTest extends WP_UnitTestCase {
 
 			self::assertContains( '_only_posts', $post_keys );
 			self::assertContains( '_not_pages', $post_keys );
+			self::assertContains( '_allowlist_wins', $post_keys );
 			self::assertContains( '_current_type', $post_keys );
 			self::assertNotContains( '_only_posts', $page_keys );
 			self::assertNotContains( '_not_pages', $page_keys );
+			self::assertNotContains( '_allowlist_wins', $page_keys );
 			self::assertContains( '_current_type', $page_keys );
 		} finally {
 			remove_filter( 'pwbulk_register_fields', $filter, 10 );
@@ -103,17 +116,12 @@ final class FieldRegistryIntegrationTest extends WP_UnitTestCase {
 		);
 
 		$post_keys       = array_column( $this->registry->get_fields( 'post' ), 'key' );
-		$attachment      = $this->registry->get_fields( 'attachment' );
-		$attachment_keys = array_column( $attachment, 'key' );
+		$attachment_keys = array_column( $this->registry->get_fields( 'attachment' ), 'key' );
 
 		self::assertNotContains( 'pwbulk_hidden_tax', $post_keys );
-		self::assertContains( '_thumbnail', $attachment_keys );
-		self::assertContains( '_wp_attachment_image_alt', $attachment_keys );
-		self::assertContains( 'post_excerpt', $attachment_keys );
-		self::assertContains( 'post_content', $attachment_keys );
-		self::assertContains( 'post_title', $attachment_keys );
-		self::assertContains( 'post_date', $attachment_keys );
-		self::assertContains( 'post_name', $attachment_keys );
+		foreach ( array( '_thumbnail', '_wp_attachment_image_alt', 'post_excerpt', 'post_content', 'post_title', 'post_date', 'post_name' ) as $expected ) {
+			self::assertContains( $expected, $attachment_keys );
+		}
 		self::assertNull( $this->registry->get_field( 'post', '_thumbnail', 'display' ) );
 	}
 }

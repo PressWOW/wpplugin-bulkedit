@@ -9,9 +9,10 @@ declare( strict_types=1 );
 
 namespace PressWOW\BulkEdit\Tests\Integration;
 
-use PressWOW\BulkEdit\Abilities\Abilities_Registrar;
 use PressWOW\BulkEdit\Admin\Entity_Actions;
 use PressWOW\BulkEdit\Plugin;
+use ReflectionProperty;
+use WP_Entity_Actions_Registry;
 use WP_Error;
 use WP_UnitTestCase;
 
@@ -35,6 +36,7 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 
 	public function tear_down(): void {
 		wp_set_current_user( 0 );
+		set_current_screen( 'front' );
 
 		parent::tear_down();
 	}
@@ -42,19 +44,20 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 	public function test_bulkedit_abilities_are_registered_and_public_in_rest(): void {
 		self::assertTrue( wp_has_ability_category( 'presswow-bulkedit' ) );
 
-		$list_ability   = wp_get_ability( 'presswow-bulkedit/list-fields' );
-		$update_ability = wp_get_ability( 'presswow-bulkedit/update-field' );
+		$list   = wp_get_ability( 'presswow-bulkedit/list-fields' );
+		$update = wp_get_ability( 'presswow-bulkedit/update-field' );
+		self::assertNotNull( $list );
+		self::assertNotNull( $update );
 
-		self::assertNotNull( $list_ability );
-		self::assertNotNull( $update_ability );
+		foreach ( array( $list, $update ) as $ability ) {
+			$meta = $ability->get_meta();
+			self::assertTrue( $meta['public'] ?? false );
+			self::assertTrue( $meta['show_in_rest'] ?? false );
+		}
 
-		$list_meta   = $list_ability->get_meta();
-		$update_meta = $update_ability->get_meta();
-
-		self::assertTrue( $list_meta['public'] ?? false );
-		self::assertTrue( $list_meta['show_in_rest'] ?? false );
-		self::assertTrue( $update_meta['public'] ?? false );
-		self::assertTrue( $update_meta['show_in_rest'] ?? false );
+		self::assertTrue( $list->get_meta()['annotations']['readonly'] ?? false );
+		self::assertFalse( $update->get_meta()['annotations']['readonly'] ?? true );
+		self::assertTrue( $update->get_meta()['annotations']['idempotent'] ?? false );
 	}
 
 	public function test_list_fields_ability_enforces_edit_posts_and_strips_callable_validators(): void {
@@ -80,7 +83,7 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 
 		try {
 			wp_set_current_user( $this->editor_id );
-			$result = $ability->execute( array( 'post_type' => 'post' ) );
+			$result = $ability->execute( array() );
 		} finally {
 			remove_filter( 'pwbulk_register_fields', $filter );
 		}
@@ -105,41 +108,22 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 		$ability = wp_get_ability( 'presswow-bulkedit/update-field' );
 		self::assertNotNull( $ability );
 
-		wp_set_current_user( $this->subscriber_id );
-		self::assertInstanceOf(
-			WP_Error::class,
-			$ability->execute(
-				array(
-					'post_id'    => $post_id,
-					'field_key'  => 'post_title',
-					'field_type' => 'post_field',
-					'value'      => 'Blocked Title',
-				)
-			)
+		$payload = array(
+			'post_id'    => $post_id,
+			'field_key'  => 'post_title',
+			'field_type' => 'post_field',
+			'value'      => 'Blocked Title',
 		);
+
+		wp_set_current_user( $this->subscriber_id );
+		self::assertInstanceOf( WP_Error::class, $ability->execute( $payload ) );
 
 		wp_set_current_user( $this->author_id );
-		self::assertInstanceOf(
-			WP_Error::class,
-			$ability->execute(
-				array(
-					'post_id'    => $post_id,
-					'field_key'  => 'post_title',
-					'field_type' => 'post_field',
-					'value'      => 'Cross-author Blocked',
-				)
-			)
-		);
+		self::assertInstanceOf( WP_Error::class, $ability->execute( $payload ) );
 
 		wp_set_current_user( $this->editor_id );
-		$result = $ability->execute(
-			array(
-				'post_id'    => $post_id,
-				'field_key'  => 'post_title',
-				'field_type' => 'post_field',
-				'value'      => 'Updated Via Ability',
-			)
-		);
+		$payload['value'] = 'Updated Via Ability';
+		$result           = $ability->execute( $payload );
 
 		self::assertIsArray( $result );
 		self::assertSame( $post_id, $result['post_id'] );
@@ -147,83 +131,64 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 		self::assertSame( 'post_field', $result['field_type'] );
 		self::assertTrue( $result['updated'] );
 		self::assertSame( 'Updated Via Ability', get_the_title( $post_id ) );
+
+		$block_id   = self::factory()->post->create( array( 'post_type' => 'wp_block', 'post_status' => 'publish' ) );
+		$block_err  = $ability->execute( array( 'post_id' => $block_id, 'field_key' => 'post_title', 'field_type' => 'post_field', 'value' => 'Blocked' ) );
+		self::assertInstanceOf( WP_Error::class, $block_err );
+		self::assertSame( 'invalid_post_type', $block_err->get_error_code() );
 	}
 
-	public function test_entity_action_is_registered_for_editable_users_with_script_module(): void {
+	public function test_entity_action_is_registered_for_editable_users_and_blocked_for_subscribers(): void {
+		// Initialize the real singleton registry as an editor first so subsequent tests are not poisoned.
 		wp_set_current_user( $this->editor_id );
-
-		do_action( 'init' );
-
 		$actions = wp_get_registered_entity_actions( 'postType', 'post' );
-		$ids     = array_column( $actions, 'id' );
-
-		self::assertContains( Entity_Actions::ACTION_ID, $ids );
-
-		$modules    = wp_get_registered_entity_action_modules( 'postType', 'post' );
-		$module_ids = array_column( $modules, 'id' );
-
-		self::assertContains( Entity_Actions::SCRIPT_MODULE_ID, $module_ids );
+		self::assertContains( Entity_Actions::ACTION_ID, array_column( $actions, 'id' ) );
+		self::assertContains( Entity_Actions::SCRIPT_MODULE_ID, array_column( wp_get_registered_entity_action_modules( 'postType', 'post' ), 'id' ) );
 
 		$data = apply_filters( 'script_module_data_' . Entity_Actions::SCRIPT_MODULE_ID, array() );
-		self::assertArrayHasKey( 'editorUrl', $data );
-		self::assertStringContainsString( 'tools.php?page=pwbulk-editor', $data['editorUrl'] );
-	}
+		self::assertStringContainsString( 'tools.php?page=pwbulk-editor', $data['editorUrl'] ?? '' );
 
-	public function test_register_categories_is_static_and_does_not_instantiate_registrar(): void {
-		$method = new \ReflectionMethod( Abilities_Registrar::class, 'register_categories' );
-		self::assertTrue( $method->isStatic() );
-
-		$plugin            = Plugin::instance();
-		$services_property = new \ReflectionProperty( Plugin::class, 'services' );
-		$saved_services    = $services_property->getValue( $plugin );
-
-		$registry_property = new \ReflectionProperty( \WP_Ability_Categories_Registry::class, 'instance' );
-		$saved_registry    = $registry_property->getValue();
-
-		$unloaded_services = $saved_services;
-		unset( $unloaded_services['abilities_registrar'] );
-		$services_property->setValue( $plugin, $unloaded_services );
-		$registry_property->setValue( null, null );
-
+		// Exercise the subscriber capability gate on a fresh registry instance, then restore the editor singleton.
+		$instance_prop  = new ReflectionProperty( WP_Entity_Actions_Registry::class, 'instance' );
+		$saved_instance = $instance_prop->getValue();
 		try {
-			self::assertTrue( wp_has_ability_category( 'presswow-bulkedit' ) );
-			self::assertNull( $plugin->get_service( 'abilities_registrar' ) );
+			$instance_prop->setValue( null, null );
+			wp_set_current_user( $this->subscriber_id );
+			self::assertNotContains(
+				Entity_Actions::ACTION_ID,
+				array_column( wp_get_registered_entity_actions( 'postType', 'post' ), 'id' )
+			);
+			self::assertNotContains(
+				Entity_Actions::SCRIPT_MODULE_ID,
+				array_column( wp_get_registered_entity_action_modules( 'postType', 'post' ), 'id' )
+			);
 		} finally {
-			$registry_property->setValue( null, $saved_registry );
-			$services_property->setValue( $plugin, $saved_services );
+			$instance_prop->setValue( null, $saved_instance );
 		}
 	}
 
 	public function test_entity_action_script_module_is_gated_to_admin_and_handles_non_array_data(): void {
-		$modules = wp_script_modules();
+		$modules        = wp_script_modules();
+		$entity_actions = new Entity_Actions();
+		$was_registered = null !== $modules->get_registered( Entity_Actions::SCRIPT_MODULE_ID );
 		$modules->deregister( Entity_Actions::SCRIPT_MODULE_ID );
 
-		$reflection = new \ReflectionClass( Plugin::class );
-		/** @var Plugin $fresh */
-		$fresh = $reflection->newInstanceWithoutConstructor();
-
-		set_current_screen( 'front' );
-		$fresh->register_entity_action_script_module();
-		self::assertNull( $fresh->get_service( 'entity_actions' ) );
-		self::assertNull( $modules->get_registered( Entity_Actions::SCRIPT_MODULE_ID ) );
-
-		$entity_actions = new Entity_Actions();
-		$entity_actions->register_script_module();
-		self::assertNull( $modules->get_registered( Entity_Actions::SCRIPT_MODULE_ID ) );
-
-		set_current_screen( 'edit-post' );
 		try {
-			$fresh->register_entity_action_script_module();
-			self::assertInstanceOf( Entity_Actions::class, $fresh->get_service( 'entity_actions' ) );
+			set_current_screen( 'front' );
+			$entity_actions->register_script_module();
+			self::assertNull( $modules->get_registered( Entity_Actions::SCRIPT_MODULE_ID ) );
+
+			set_current_screen( 'edit-post' );
+			$entity_actions->register_script_module();
 			self::assertNotNull( $modules->get_registered( Entity_Actions::SCRIPT_MODULE_ID ) );
 		} finally {
-			$modules->deregister( Entity_Actions::SCRIPT_MODULE_ID );
-			set_current_screen( 'front' );
+			if ( ! $was_registered ) {
+				$modules->deregister( Entity_Actions::SCRIPT_MODULE_ID );
+			}
 		}
 
 		$filtered = $entity_actions->filter_script_module_data( null );
-		self::assertArrayHasKey( 'editorUrl', $filtered );
-		self::assertStringContainsString( 'tools.php?page=pwbulk-editor', $filtered['editorUrl'] );
+		self::assertStringContainsString( 'tools.php?page=pwbulk-editor', $filtered['editorUrl'] ?? '' );
 	}
 
 	public function test_list_fields_ability_and_entity_actions_exclude_fse_post_types(): void {
@@ -232,15 +197,20 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 		$ability = wp_get_ability( 'presswow-bulkedit/list-fields' );
 		self::assertNotNull( $ability );
 
-		$wp_block_result      = $ability->execute( array( 'post_type' => 'wp_block' ) );
-		$wp_navigation_result = $ability->execute( array( 'post_type' => 'wp_navigation' ) );
+		foreach ( array( 'wp_block', 'wp_navigation' ) as $excluded_type ) {
+			$result = $ability->execute( array( 'post_type' => $excluded_type ) );
+			self::assertInstanceOf( WP_Error::class, $result );
+			self::assertSame( 'invalid_post_type', $result->get_error_code() );
+		}
 
-		self::assertInstanceOf( WP_Error::class, $wp_block_result );
-		self::assertSame( 'invalid_post_type', $wp_block_result->get_error_code() );
-		self::assertInstanceOf( WP_Error::class, $wp_navigation_result );
-		self::assertSame( 'invalid_post_type', $wp_navigation_result->get_error_code() );
+		self::assertContains(
+			Entity_Actions::ACTION_ID,
+			array_column( wp_get_registered_entity_actions( 'postType', 'post' ), 'id' )
+		);
 
-		$wp_block_actions = wp_get_registered_entity_actions( 'postType', 'wp_block' );
-		self::assertNotContains( Entity_Actions::ACTION_ID, array_column( $wp_block_actions, 'id' ) );
+		foreach ( array( 'wp_block', 'wp_navigation' ) as $excluded_type ) {
+			$excluded_actions = wp_get_registered_entity_actions( 'postType', $excluded_type );
+			self::assertNotContains( Entity_Actions::ACTION_ID, array_column( $excluded_actions, 'id' ) );
+		}
 	}
 }

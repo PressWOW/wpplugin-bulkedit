@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<phpunit bootstrap="tests/bootstrap-multilanguage.php" colors="true">
+<phpunit bootstrap="tests/bootstrap-multilingual.php" colors="true">
 	<testsuites>
 		<testsuite name="PressWOW Bulk Edit Multi-Language-only behavior">
 			<file>tests/multilingual/MultiLanguageBehaviorIntegrationTest.php</file>

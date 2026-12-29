@@ -1,6 +1,6 @@
 <?php
 /**
- * REST API controller for inline field updates.
+ * REST API controller for inline field updates and quick view.
  *
  * @package PressWOW\BulkEdit\REST
  */
@@ -9,59 +9,39 @@ declare( strict_types=1 );
 
 namespace PressWOW\BulkEdit\REST;
 
-use PressWOW\BulkEdit\Services\Post_Updater;
 use PressWOW\BulkEdit\Services\Field_Registry;
+use PressWOW\BulkEdit\Services\Post_Updater;
+use WP_Error;
 use WP_Post;
 use WP_REST_Controller;
 use WP_REST_Request;
 use WP_REST_Response;
 use WP_REST_Server;
-use WP_Error;
 
-/**
- * Handles AJAX inline saves from the bulk edit table.
- */
 final class Update_Controller extends WP_REST_Controller {
-	/**
-	 * REST namespace.
-	 *
-	 * @var string
-	 */
+
+	/** @var string */
 	protected $namespace = 'pwbulk/v1';
 
-	/**
-	 * REST base.
-	 *
-	 * @var string
-	 */
+	/** @var string */
 	protected $rest_base = 'update';
 
-	/**
-	 * Constructor.
-	 *
-	 * @param Post_Updater   $updater        The post updater service.
-	 * @param Field_Registry $field_registry The field registry service.
-	 */
 	public function __construct(
-		private Post_Updater $updater,
-		private Field_Registry $field_registry
+		private readonly Post_Updater $updater,
+		private readonly Field_Registry $field_registry
 	) {}
 
-	/**
-	 * Register hooks.
-	 *
-	 * @return void
-	 */
-	public function register_hooks(): void {
-		add_action( 'rest_api_init', array( $this, 'register_routes' ) );
-	}
-
-	/**
-	 * Register REST routes.
-	 *
-	 * @return void
-	 */
 	public function register_routes(): void {
+		$update_args = Post_Updater::get_update_field_schema();
+		foreach ( array( 'post_id', 'field_key', 'field_type', 'value' ) as $key ) {
+			$update_args[ $key ]['required'] = true;
+		}
+		$update_args['operation']['required']          = false;
+		$update_args['post_id']['validate_callback']   = 'rest_validate_request_arg';
+		$update_args['post_id']['sanitize_callback']   = 'absint';
+		$update_args['field_key']['validate_callback'] = 'rest_validate_request_arg';
+		$update_args['field_key']['sanitize_callback'] = 'sanitize_text_field';
+
 		register_rest_route(
 			$this->namespace,
 			'/' . $this->rest_base,
@@ -69,40 +49,7 @@ final class Update_Controller extends WP_REST_Controller {
 				'methods'             => WP_REST_Server::CREATABLE,
 				'callback'            => array( $this, 'update_field' ),
 				'permission_callback' => array( $this, 'check_permission' ),
-				'args'                => array(
-					'post_id'    => array(
-						'required'          => true,
-						'type'              => 'integer',
-						'minimum'           => 1,
-						'validate_callback' => 'rest_validate_request_arg',
-						'sanitize_callback' => 'absint',
-					),
-					'field_key'  => array(
-						'required'          => true,
-						'type'              => 'string',
-						'minLength'         => 1,
-						'validate_callback' => 'rest_validate_request_arg',
-						'sanitize_callback' => 'sanitize_text_field',
-					),
-					'field_type' => array(
-						'required' => true,
-						'type'     => 'string',
-						'enum'     => array( 'post_field', 'taxonomy', 'meta' ),
-					),
-					'operation'  => array(
-						'required' => false,
-						'type'     => 'string',
-						'enum'     => array( 'set', 'add', 'remove' ),
-						'default'  => 'set',
-					),
-					'value'      => array(
-						'required' => true,
-						'type'     => array( 'string', 'integer', 'number', 'boolean', 'array', 'null' ),
-						'items'    => array(
-							'type' => array( 'string', 'integer', 'number', 'boolean', 'null' ),
-						),
-					),
-				),
+				'args'                => $update_args,
 			)
 		);
 
@@ -126,74 +73,21 @@ final class Update_Controller extends WP_REST_Controller {
 		);
 	}
 
-	/**
-	 * Check if the current user can edit the post.
-	 *
-	 * @param WP_REST_Request $request The request object.
-	 * @return bool|WP_Error True if allowed, WP_Error otherwise.
-	 */
 	public function check_permission( WP_REST_Request $request ): bool|WP_Error {
-		$raw_post_id = $request->get_param( 'post_id' );
-		$post_id     = is_scalar( $raw_post_id ) ? absint( $raw_post_id ) : 0;
-
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
-			return $this->error(
-				'forbidden',
-				__( 'You do not have permission to edit this post.', 'presswow-bulkedit' ),
-				403
-			);
-		}
-
-		return true;
+		return $this->can_edit_post_param( $request, 'post_id', __( 'You do not have permission to edit this post.', 'presswow-bulkedit' ) );
 	}
 
-	/**
-	 * Update a single field on a single post.
-	 *
-	 * @param WP_REST_Request $request The request object.
-	 * @return WP_REST_Response|WP_Error
-	 */
+	public function check_quick_view_permission( WP_REST_Request $request ): bool|WP_Error {
+		return $this->can_edit_post_param( $request, 'id', __( 'You do not have permission to view this post.', 'presswow-bulkedit' ) );
+	}
+
 	public function update_field( WP_REST_Request $request ): WP_REST_Response|WP_Error {
-		$raw_post_id    = $request->get_param( 'post_id' );
-		$raw_field_key  = $request->get_param( 'field_key' );
-		$raw_field_type = $request->get_param( 'field_type' );
-		$raw_operation  = $request->get_param( 'operation' );
-		$value          = $request->get_param( 'value' );
+		$post_id    = is_scalar( $request->get_param( 'post_id' ) ) ? absint( $request->get_param( 'post_id' ) ) : 0;
+		$field_key  = is_string( $request->get_param( 'field_key' ) ) ? $request->get_param( 'field_key' ) : '';
+		$field_type = is_string( $request->get_param( 'field_type' ) ) ? $request->get_param( 'field_type' ) : '';
+		$operation  = is_string( $request->get_param( 'operation' ) ) ? $request->get_param( 'operation' ) : 'set';
 
-		$post_id    = is_scalar( $raw_post_id ) ? absint( $raw_post_id ) : 0;
-		$field_key  = is_string( $raw_field_key ) ? $raw_field_key : '';
-		$field_type = is_string( $raw_field_type ) ? $raw_field_type : '';
-		$operation  = is_string( $raw_operation ) ? $raw_operation : 'set';
-
-		$post = get_post( $post_id );
-		if ( ! $post instanceof WP_Post ) {
-			return $this->error(
-				'not_found',
-				__( 'Post not found.', 'presswow-bulkedit' ),
-				404
-			);
-		}
-
-		if ( ! Field_Registry::is_supported_post_type( $post->post_type ) ) {
-			return $this->error(
-				'invalid_post_type',
-				__( 'Invalid or unsupported post type.', 'presswow-bulkedit' ),
-				400
-			);
-		}
-
-		$field_def = $this->field_registry->get_field( $post->post_type, $field_key, $field_type );
-
-		if ( ! $field_def ) {
-			return $this->error(
-				'invalid_field',
-				__( 'Invalid field.', 'presswow-bulkedit' ),
-				400
-			);
-		}
-
-		$result = $this->updater->update( $post_id, $field_key, $field_type, $value, $field_def, $operation );
-
+		$result = $this->updater->update_registered_field( $this->field_registry, $post_id, $field_key, $field_type, $request->get_param( 'value' ), $operation, 'not_found', 'invalid_field' );
 		if ( is_wp_error( $result ) ) {
 			return $result;
 		}
@@ -207,56 +101,14 @@ final class Update_Controller extends WP_REST_Controller {
 		);
 	}
 
-	/**
-	 * Check if the current user can view the post for quick view.
-	 *
-	 * @param WP_REST_Request $request The request object.
-	 * @return bool|WP_Error True if allowed, WP_Error otherwise.
-	 */
-	public function check_quick_view_permission( WP_REST_Request $request ): bool|WP_Error {
-		$raw_id  = $request->get_param( 'id' );
-		$post_id = is_scalar( $raw_id ) ? absint( $raw_id ) : 0;
-
-		if ( ! current_user_can( 'edit_post', $post_id ) ) {
-			return $this->error(
-				'forbidden',
-				__( 'You do not have permission to view this post.', 'presswow-bulkedit' ),
-				403
-			);
-		}
-
-		return true;
-	}
-
-	/**
-	 * Get post title and sanitized content for quick view.
-	 *
-	 * @param WP_REST_Request $request The request object.
-	 * @return WP_REST_Response|WP_Error
-	 */
 	public function get_quick_view( WP_REST_Request $request ): WP_REST_Response|WP_Error {
-		$raw_id  = $request->get_param( 'id' );
-		$post_id = is_scalar( $raw_id ) ? absint( $raw_id ) : 0;
-		$post    = get_post( $post_id );
-
+		$raw_id = $request->get_param( 'id' );
+		$post   = get_post( is_scalar( $raw_id ) ? absint( $raw_id ) : 0 );
 		if ( ! $post instanceof WP_Post ) {
-			return $this->error(
-				'not_found',
-				__( 'Post not found.', 'presswow-bulkedit' ),
-				404
-			);
+			return new WP_Error( 'not_found', __( 'Post not found.', 'presswow-bulkedit' ), array( 'status' => 404 ) );
 		}
 
-		$content = $post->post_content;
-
-		// Replace headline tags with bold text + line break.
-		$content = preg_replace(
-			'/<h[1-6][^>]*>(.*?)<\/h[1-6]>/is',
-			'<strong>$1</strong><br>',
-			$content
-		) ?? $content;
-
-		// Strip all remaining HTML tags except <strong> and <br>.
+		$content = preg_replace( '/<h[1-6][^>]*>(.*?)<\/h[1-6]>/is', '<strong>$1</strong><br>', $post->post_content ) ?? $post->post_content;
 		$content = wp_kses(
 			$content,
 			array(
@@ -264,10 +116,7 @@ final class Update_Controller extends WP_REST_Controller {
 				'br'     => array(),
 			)
 		);
-
-		// Collapse excessive whitespace and normalize line breaks.
-		$content = preg_replace( '/(\s*<br\s*\/?>\s*){3,}/i', '<br><br>', $content ) ?? $content;
-		$content = trim( $content );
+		$content = trim( preg_replace( '/(\s*<br\s*\/?>\s*){3,}/i', '<br><br>', $content ) ?? $content );
 
 		return new WP_REST_Response(
 			array(
@@ -277,15 +126,11 @@ final class Update_Controller extends WP_REST_Controller {
 		);
 	}
 
-	/**
-	 * Create a REST error response.
-	 *
-	 * @param string $code    Error code.
-	 * @param string $message Error message.
-	 * @param int    $status  HTTP status code.
-	 * @return WP_Error
-	 */
-	protected function error( string $code, string $message, int $status = 400 ): WP_Error {
-		return new WP_Error( $code, $message, array( 'status' => $status ) );
+	private function can_edit_post_param( WP_REST_Request $request, string $param, string $message ): bool|WP_Error {
+		$raw = $request->get_param( $param );
+		if ( ! current_user_can( 'edit_post', is_scalar( $raw ) ? absint( $raw ) : 0 ) ) {
+			return new WP_Error( 'forbidden', $message, array( 'status' => 403 ) );
+		}
+		return true;
 	}
 }

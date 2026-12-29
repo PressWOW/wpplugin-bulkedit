@@ -1,11 +1,9 @@
 # PressWOW Bulk Edit
 
-Spreadsheet-style admin editor for WordPress posts, attachments, taxonomy assignments, post meta, and sibling-plugin fields with inline REST saves.
+Edit posts, attachments, taxonomy assignments and registered post meta in a spreadsheet under Tools > Bulk Edit. Open selected records from the post or media list or from DataViews. Each change saves inline through the REST API.
 
-## Purpose
+Requires WordPress 7.2+ and PHP 8.5+. Install PressWOW Multi-Language for optional language filtering.
 
-Bulk Edit consolidates supported post, attachment, taxonomy, and registered meta fields into one admin table under Tools > Bulk Edit, linked from post and media list views and DataViews.
-
-Requires WordPress 7.2+ and PHP 8.5+. Language filtering integrates optionally with PressWOW Multi-Language or Polylang. Plugin updates use WordPress Update URI via PressWOW Console (`PW_CONSOLE_USER` and `PW_CONSOLE_LICENSE` in `wp-config.php`).
+For updates through PressWOW Console, define `PW_CONSOLE_USER` and `PW_CONSOLE_LICENSE` in `wp-config.php`.
 
 Licensed under the [MIT License](LICENSE.md).

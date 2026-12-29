@@ -52,6 +52,11 @@ describe( 'PressWOW Bulk Edit entity actions module', () => {
 		expect( getEditorBaseUrl( document ) ).toBe(
 			'https://example.test/wp-admin/tools.php?page=pwbulk-editor'
 		);
+
+		script.textContent = '{invalid json';
+		expect( getEditorBaseUrl( document ) ).toBe(
+			'tools.php?page=pwbulk-editor'
+		);
 	} );
 
 	test( 'buildBulkEditUrl constructs single and bulk item URLs cleanly', () => {

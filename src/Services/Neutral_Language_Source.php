@@ -11,7 +11,6 @@ namespace PressWOW\BulkEdit\Services;
 
 use WP_Query;
 
-/** Provides ordinary WordPress behavior without multilingual filtering. */
 final class Neutral_Language_Source implements Language_Source {
 
 	/** @return array<string, string> */
@@ -24,7 +23,7 @@ final class Neutral_Language_Source implements Language_Source {
 		return $post_id > 0 ? array( $post_id ) : array();
 	}
 
-	/** @param array<string, mixed> $args Base WP_Query arguments. */
+	/** @param array<string, mixed> $args */
 	public function query_posts( array $args, string $language ): WP_Query {
 		return new WP_Query( $args );
 	}

@@ -16,13 +16,13 @@ use WP_UnitTestCase;
 final class PostUpdaterIntegrationTest extends WP_UnitTestCase {
 	private Post_Updater $updater;
 
-	protected function setUp(): void {
-		parent::setUp();
+	public function set_up(): void {
+		parent::set_up();
 
 		$this->updater = new Post_Updater();
 	}
 
-	protected function tearDown(): void {
+	public function tear_down(): void {
 		wp_set_current_user( 0 );
 		if ( taxonomy_exists( 'pwbulk_restricted_tax' ) ) {
 			unregister_taxonomy( 'pwbulk_restricted_tax' );
@@ -31,7 +31,26 @@ final class PostUpdaterIntegrationTest extends WP_UnitTestCase {
 			unregister_post_type( 'pwbulk_book' );
 		}
 
-		parent::tearDown();
+		parent::tear_down();
+	}
+
+	/**
+	 * Build a minimal field definition for updater tests.
+	 *
+	 * @param array<string, mixed> $extra Extra field attributes.
+	 * @return array<string, mixed>
+	 */
+	private function field( string $key, string $type, string $field_type = 'meta', array $extra = array() ): array {
+		return array_merge(
+			array(
+				'name'       => $key,
+				'key'        => $key,
+				'type'       => $type,
+				'field_type' => $field_type,
+				'default'    => true,
+			),
+			$extra
+		);
 	}
 
 	public function test_updates_core_post_fields_with_sanitization_and_date_gmt_sync(): void {
@@ -42,434 +61,218 @@ final class PostUpdaterIntegrationTest extends WP_UnitTestCase {
 			)
 		);
 
-		$title_result = $this->updater->update(
-			$post_id,
-			'post_title',
-			'post_field',
-			'<b>After</b>',
-			array(
-				'name'       => 'Title',
-				'key'        => 'post_title',
-				'type'       => 'text',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
-
-		$date_result = $this->updater->update(
-			$post_id,
-			'post_date',
-			'post_field',
-			'2026-02-03T14:15',
-			array(
-				'name'       => 'Date',
-				'key'        => 'post_date',
-				'type'       => 'datetime',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
+		self::assertTrue( $this->updater->update( $post_id, 'post_title', 'post_field', '<b>After</b>', $this->field( 'post_title', 'text', 'post_field' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, 'post_content', 'post_field', 'Updated body', $this->field( 'post_content', 'textarea', 'post_field' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, 'post_date', 'post_field', '2026-02-03T14:15', $this->field( 'post_date', 'datetime', 'post_field' ) ) );
 
 		$post = get_post( $post_id );
-
-		self::assertTrue( $title_result );
-		self::assertTrue( $date_result );
 		self::assertNotNull( $post );
 		self::assertSame( 'After', $post->post_title );
+		self::assertSame( 'Updated body', $post->post_content );
 		self::assertSame( '2026-02-03 14:15:00', $post->post_date );
 		self::assertNotSame( '0000-00-00 00:00:00', $post->post_date_gmt );
 	}
 
-	public function test_blocks_invalid_select_options_and_validation_errors(): void {
-		$post_id = self::factory()->post->create();
+	public function test_preserves_backslashes_via_wp_slash_across_post_scalar_meta_and_multi_select(): void {
+		$post_id      = self::factory()->post->create();
+		$title_value  = 'Path C:\Users\steffi\docs and a\\b';
+		$excerpt_val  = 'Regex \d+\s+\\1';
+		$text_meta    = 'C:\Program Files\PressWOW';
+		$textarea_val = "Line 1 \\n literal\nC:\\temp\\file";
+		$multi_values = array( 'a\b', 'c\\d' );
 
-		$invalid_option = $this->updater->update(
-			$post_id,
-			'post_status',
-			'post_field',
-			'future',
+		self::assertTrue( $this->updater->update( $post_id, 'post_title', 'post_field', $title_value, $this->field( 'post_title', 'text', 'post_field' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, 'post_excerpt', 'post_field', $excerpt_val, $this->field( 'post_excerpt', 'textarea', 'post_field' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, '_path_meta', 'meta', $text_meta, $this->field( '_path_meta', 'text' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, '_notes_meta', 'meta', $textarea_val, $this->field( '_notes_meta', 'textarea' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, '_slash_multi', 'meta', $multi_values, $this->field( '_slash_multi', 'multi_select', 'meta', array( 'operations' => array( 'set', 'add' ) ) ), 'set' ) );
+		self::assertTrue( $this->updater->update( $post_id, '_slash_multi', 'meta', array( 'e\f' ), $this->field( '_slash_multi', 'multi_select', 'meta', array( 'operations' => array( 'set', 'add' ) ) ), 'add' ) );
+
+		$post = get_post( $post_id );
+		self::assertNotNull( $post );
+		self::assertSame( $title_value, $post->post_title );
+		self::assertSame( $excerpt_val, $post->post_excerpt );
+		self::assertSame( $text_meta, get_post_meta( $post_id, '_path_meta', true ) );
+		self::assertSame( $textarea_val, get_post_meta( $post_id, '_notes_meta', true ) );
+		self::assertSame( array( 'a\b', 'c\\d', 'e\f' ), get_post_meta( $post_id, '_slash_multi', true ) );
+	}
+
+	public function test_multi_select_defaults_to_set_only_when_operations_omitted(): void {
+		$post_id = self::factory()->post->create();
+		$def     = $this->field(
+			'_channels',
+			'multi_select',
+			'meta',
 			array(
-				'name'       => 'Status',
-				'key'        => 'post_status',
-				'type'       => 'select',
-				'field_type' => 'post_field',
-				'default'    => false,
-				'options'    => array(
-					'publish' => 'Published',
-					'draft'   => 'Draft',
+				'options' => array(
+					'newsletter' => 'Newsletter',
+					'social'     => 'Social',
 				),
 			)
 		);
 
-		$validation_error = $this->updater->update(
-			$post_id,
-			'_price',
-			'meta',
-			'-1',
-			array(
-				'name'       => 'Price',
-				'key'        => '_price',
-				'type'       => 'number',
-				'field_type' => 'meta',
-				'default'    => true,
-				'validate'   => static fn(): WP_Error => new WP_Error( 'invalid_price', 'Price is invalid.', array( 'status' => 400 ) ),
-			)
-		);
+		self::assertTrue( $this->updater->update( $post_id, '_channels', 'meta', array( 'newsletter' ), $def, 'set' ) );
+		self::assertSame( array( 'newsletter' ), get_post_meta( $post_id, '_channels', true ) );
 
-		self::assertWPError( $invalid_option );
-		self::assertSame( 'invalid_option', $invalid_option->get_error_code() );
-		self::assertWPError( $validation_error );
-		self::assertSame( 'invalid_price', $validation_error->get_error_code() );
-		self::assertSame( '', get_post_meta( $post_id, '_price', true ) );
+		$add_error    = $this->updater->update( $post_id, '_channels', 'meta', array( 'social' ), $def, 'add' );
+		$remove_error = $this->updater->update( $post_id, '_channels', 'meta', array( 'newsletter' ), $def, 'remove' );
+
+		self::assertWPError( $add_error );
+		self::assertSame( 'invalid_multi_select_operation', $add_error->get_error_code() );
+		self::assertWPError( $remove_error );
+		self::assertSame( 'invalid_multi_select_operation', $remove_error->get_error_code() );
+		self::assertSame( array( 'newsletter' ), get_post_meta( $post_id, '_channels', true ) );
 	}
 
-	public function test_updates_meta_multi_select_and_taxonomies(): void {
+	public function test_updates_meta_multi_select_taxonomies_and_sanitizes_scalars(): void {
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
 
 		$post_id     = self::factory()->post->create();
 		$category_id = self::factory()->category->create( array( 'name' => 'Bulk Terms' ) );
+		$multi_def   = $this->field( '_channels', 'multi_select', 'meta', array( 'operations' => array( 'set', 'add', 'remove' ) ) );
 
-		update_post_meta( $post_id, '_channels', array( 'newsletter' ) );
+		self::assertTrue( $this->updater->update( $post_id, '_channels', 'meta', array( 'search', 'search', ' social ' ), $multi_def, 'set' ) );
+		self::assertTrue( $this->updater->update( $post_id, '_channels', 'meta', array( 'newsletter' ), $multi_def, 'add' ) );
+		self::assertTrue( $this->updater->update( $post_id, '_channels', 'meta', array( 'social' ), $multi_def, 'remove' ) );
+		self::assertSame( array( 'search', 'newsletter' ), get_post_meta( $post_id, '_channels', true ) );
 
-		$set_meta = $this->updater->update(
-			$post_id,
-			'_channels',
-			'meta',
-			array( 'search', 'search', ' social ' ),
-			array(
-				'name'       => 'Channels',
-				'key'        => '_channels',
-				'type'       => 'multi_select',
-				'field_type' => 'meta',
-				'default'    => true,
-			),
-			'set'
-		);
-
-		$add_meta = $this->updater->update(
-			$post_id,
-			'_channels',
-			'meta',
-			array( 'newsletter' ),
-			array(
-				'name'       => 'Channels',
-				'key'        => '_channels',
-				'type'       => 'multi_select',
-				'field_type' => 'meta',
-				'default'    => true,
-			),
-			'add'
-		);
-
-		$taxonomy = $this->updater->update(
-			$post_id,
-			'category',
-			'taxonomy',
-			array( $category_id ),
-			array(
-				'name'       => 'Categories',
-				'key'        => 'category',
-				'type'       => 'taxonomy_hierarchical',
-				'field_type' => 'taxonomy',
-				'default'    => true,
-			)
-		);
-
-		self::assertTrue( $set_meta );
-		self::assertTrue( $add_meta );
-		self::assertSame( array( 'search', 'social', 'newsletter' ), get_post_meta( $post_id, '_channels', true ) );
-		self::assertTrue( $taxonomy );
+		self::assertTrue( $this->updater->update( $post_id, 'category', 'taxonomy', array( $category_id ), $this->field( 'category', 'taxonomy_hierarchical', 'taxonomy' ) ) );
 		self::assertSame( array( $category_id ), wp_get_post_categories( $post_id ) );
-	}
 
-	public function test_rejects_invalid_field_types_post_fields_dates_authors_and_multi_select_payloads(): void {
-		$post_id = self::factory()->post->create();
-		$author  = self::factory()->user->create( array( 'role' => 'author' ) );
-
-		wp_set_current_user( $author );
-
-		$author_result = $this->updater->update(
-			$post_id,
-			'post_author',
-			'post_field',
-			$author,
-			array(
-				'name'       => 'Author',
-				'key'        => 'post_author',
-				'type'       => 'select',
-				'field_type' => 'post_field',
-				'default'    => false,
-			)
-		);
-
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
-
-		$invalid_author = $this->updater->update(
-			$post_id,
-			'post_author',
-			'post_field',
-			999999,
-			array(
-				'name'       => 'Author',
-				'key'        => 'post_author',
-				'type'       => 'select',
-				'field_type' => 'post_field',
-				'default'    => false,
-			)
-		);
-
-		$invalid_field_type = $this->updater->update(
-			$post_id,
-			'post_title',
-			'display',
-			'Nope',
-			array(
-				'name'       => 'Title',
-				'key'        => 'post_title',
-				'type'       => 'text',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
-
-		$invalid_post_field = $this->updater->update(
-			$post_id,
-			'post_password',
-			'post_field',
-			'secret',
-			array(
-				'name'       => 'Password',
-				'key'        => 'post_password',
-				'type'       => 'text',
-				'field_type' => 'post_field',
-				'default'    => false,
-			)
-		);
-
-		$invalid_date = $this->updater->update(
-			$post_id,
-			'post_date',
-			'post_field',
-			'2026-99-99T99:99',
-			array(
-				'name'       => 'Date',
-				'key'        => 'post_date',
-				'type'       => 'datetime',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
-
-		$invalid_multi_select_value = $this->updater->update(
-			$post_id,
-			'_channels',
-			'meta',
-			'newsletter',
-			array(
-				'name'       => 'Channels',
-				'key'        => '_channels',
-				'type'       => 'multi_select',
-				'field_type' => 'meta',
-				'default'    => true,
-			)
-		);
-
-		$invalid_multi_select_operation = $this->updater->update(
-			$post_id,
-			'_channels',
-			'meta',
-			array( 'newsletter' ),
-			array(
-				'name'       => 'Channels',
-				'key'        => '_channels',
-				'type'       => 'multi_select',
-				'field_type' => 'meta',
-				'default'    => true,
-			),
-			'replace'
-		);
-
-		self::assertWPError( $author_result );
-		self::assertSame( 'forbidden', $author_result->get_error_code() );
-		self::assertWPError( $invalid_author );
-		self::assertSame( 'invalid_author', $invalid_author->get_error_code() );
-		self::assertWPError( $invalid_field_type );
-		self::assertSame( 'invalid_field_type', $invalid_field_type->get_error_code() );
-		self::assertWPError( $invalid_post_field );
-		self::assertSame( 'invalid_post_field', $invalid_post_field->get_error_code() );
-		self::assertWPError( $invalid_date );
-		self::assertSame( 'invalid_date', $invalid_date->get_error_code() );
-		self::assertWPError( $invalid_multi_select_value );
-		self::assertSame( 'invalid_multi_select_value', $invalid_multi_select_value->get_error_code() );
-		self::assertWPError( $invalid_multi_select_operation );
-		self::assertSame( 'invalid_multi_select_operation', $invalid_multi_select_operation->get_error_code() );
-	}
-
-	public function test_sanitizes_scalar_meta_values_and_removes_multi_select_entries(): void {
-		$post_id = self::factory()->post->create();
-
-		update_post_meta( $post_id, '_channels', array( 'newsletter', 'social', 'search' ) );
-
-		$textarea = $this->updater->update(
-			$post_id,
-			'_notes',
-			'meta',
-			"<b>Line</b>\n<script>alert(1)</script>",
-			array(
-				'name'       => 'Notes',
-				'key'        => '_notes',
-				'type'       => 'textarea',
-				'field_type' => 'meta',
-				'default'    => true,
-			)
-		);
-
-		$number = $this->updater->update(
-			$post_id,
-			'_score',
-			'meta',
-			'42.5',
-			array(
-				'name'       => 'Score',
-				'key'        => '_score',
-				'type'       => 'number',
-				'field_type' => 'meta',
-				'default'    => true,
-			)
-		);
-
-		$checkbox = $this->updater->update(
-			$post_id,
-			'_featured',
-			'meta',
-			'0',
-			array(
-				'name'       => 'Featured',
-				'key'        => '_featured',
-				'type'       => 'checkbox',
-				'field_type' => 'meta',
-				'default'    => true,
-			)
-		);
-
-		$url = $this->updater->update(
-			$post_id,
-			'_source',
-			'meta',
-			'https://example.com/?a=<b>',
-			array(
-				'name'       => 'Source',
-				'key'        => '_source',
-				'type'       => 'url',
-				'field_type' => 'meta',
-				'default'    => true,
-			)
-		);
-
-		$email = $this->updater->update(
-			$post_id,
-			'_contact',
-			'meta',
-			'Name <editor@example.com>',
-			array(
-				'name'       => 'Contact',
-				'key'        => '_contact',
-				'type'       => 'email',
-				'field_type' => 'meta',
-				'default'    => true,
-			)
-		);
-
-		$remove = $this->updater->update(
-			$post_id,
-			'_channels',
-			'meta',
-			array( 'social' ),
-			array(
-				'name'       => 'Channels',
-				'key'        => '_channels',
-				'type'       => 'multi_select',
-				'field_type' => 'meta',
-				'default'    => true,
-			),
-			'remove'
-		);
-
-		self::assertTrue( $textarea );
-		self::assertStringContainsString( 'Line', (string) get_post_meta( $post_id, '_notes', true ) );
-		self::assertStringNotContainsString( '<script>', (string) get_post_meta( $post_id, '_notes', true ) );
-		self::assertTrue( $number );
-		self::assertSame( '42.5', get_post_meta( $post_id, '_score', true ) );
-		self::assertTrue( $checkbox );
-		self::assertSame( '', get_post_meta( $post_id, '_featured', true ) );
-		self::assertTrue( $url );
-		self::assertSame( 'https://example.com/?a=b', get_post_meta( $post_id, '_source', true ) );
-		self::assertTrue( $email );
-		self::assertSame( 'Nameeditor@example.com', get_post_meta( $post_id, '_contact', true ) );
-		self::assertTrue( $remove );
-		self::assertSame( array( 'newsletter', 'search' ), get_post_meta( $post_id, '_channels', true ) );
-	}
-
-	public function test_updates_flat_taxonomy_from_comma_separated_names(): void {
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
-
-		$post_id = self::factory()->post->create();
-
-		$result = $this->updater->update(
-			$post_id,
-			'post_tag',
-			'taxonomy',
-			'Alpha, <b>Beta</b>, Alpha',
-			array(
-				'name'       => 'Tags',
-				'key'        => 'post_tag',
-				'type'       => 'taxonomy_flat',
-				'field_type' => 'taxonomy',
-				'default'    => true,
-			)
-		);
-
+		self::assertTrue( $this->updater->update( $post_id, 'post_tag', 'taxonomy', 'Alpha, <b>Beta</b>, Alpha', $this->field( 'post_tag', 'taxonomy_flat', 'taxonomy' ) ) );
 		$tags = wp_get_post_terms( $post_id, 'post_tag', array( 'fields' => 'names' ) );
-
-		self::assertTrue( $result );
 		self::assertContains( 'Alpha', $tags );
 		self::assertContains( 'Beta', $tags );
+
+		self::assertTrue( $this->updater->update( $post_id, '_notes', 'meta', "<b>Line</b>\n<script>alert(1)</script>", $this->field( '_notes', 'textarea' ) ) );
+		self::assertStringContainsString( 'Line', (string) get_post_meta( $post_id, '_notes', true ) );
+		self::assertStringNotContainsString( '<script>', (string) get_post_meta( $post_id, '_notes', true ) );
+
+		self::assertTrue( $this->updater->update( $post_id, '_score', 'meta', '42.5', $this->field( '_score', 'number' ) ) );
+		self::assertSame( '42.5', get_post_meta( $post_id, '_score', true ) );
+
+		self::assertTrue( $this->updater->update( $post_id, '_featured', 'meta', '1', $this->field( '_featured', 'checkbox' ) ) );
+		self::assertSame( '1', get_post_meta( $post_id, '_featured', true ) );
+		self::assertTrue( $this->updater->update( $post_id, '_featured', 'meta', '0', $this->field( '_featured', 'checkbox' ) ) );
+		self::assertSame( '', get_post_meta( $post_id, '_featured', true ) );
+
+		self::assertTrue( $this->updater->update( $post_id, '_source', 'meta', 'https://example.com/?a=<b>', $this->field( '_source', 'url' ) ) );
+		self::assertSame( 'https://example.com/?a=b', get_post_meta( $post_id, '_source', true ) );
+
+		self::assertTrue( $this->updater->update( $post_id, '_contact', 'meta', 'Name <editor@example.com>', $this->field( '_contact', 'email' ) ) );
+		self::assertSame( 'Nameeditor@example.com', get_post_meta( $post_id, '_contact', true ) );
+	}
+
+	/**
+	 * @dataProvider provide_invalid_updates
+	 *
+	 * @param array<string, mixed> $extra Field definition overrides.
+	 */
+	public function test_rejects_invalid_payloads_options_and_operations(
+		string $field_key,
+		string $type,
+		string $field_type,
+		mixed $value,
+		string $expected_code,
+		string $operation = 'set',
+		array $extra = array()
+	): void {
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$post_id = self::factory()->post->create(
+			array(
+				'post_title' => 'Original Title',
+				'post_date'  => '2026-01-15 10:00:00',
+			)
+		);
+
+		$result = $this->updater->update( $post_id, $field_key, $field_type, $value, $this->field( $field_key, $type, $field_type, $extra ), $operation );
+
+		self::assertWPError( $result );
+		self::assertSame( $expected_code, $result->get_error_code() );
+		self::assertSame( 'Original Title', get_post( $post_id )->post_title );
+		self::assertSame( '2026-01-15 10:00:00', get_post( $post_id )->post_date );
+	}
+
+	/**
+	 * @return array<string, array<int, mixed>>
+	 */
+	public function provide_invalid_updates(): array {
+		return array(
+			'invalid field_type'            => array( 'post_title', 'text', 'display', 'Nope', 'invalid_field_type' ),
+			'disallowed post_field'         => array( 'post_password', 'text', 'post_field', 'secret', 'invalid_post_field' ),
+			'invalid select option on post' => array( 'post_status', 'select', 'post_field', 'future', 'invalid_option', 'set', array( 'options' => array( 'publish' => 'Pub', 'draft' => 'Draft' ) ) ),
+			'invalid author id'             => array( 'post_author', 'select', 'post_field', 999999, 'invalid_author' ),
+			'malformed post_date'           => array( 'post_date', 'datetime', 'post_field', '2026-99-99T99:99', 'invalid_date' ),
+			'empty post_date'               => array( 'post_date', 'datetime', 'post_field', '', 'invalid_date' ),
+			'whitespace post_date'          => array( 'post_date', 'datetime', 'post_field', '   ', 'invalid_date' ),
+			'array on post_title'           => array( 'post_title', 'text', 'post_field', array( 'bad' ), 'invalid_value' ),
+			'array on scalar meta'          => array( '_notes', 'text', 'meta', array( 'bad' ), 'invalid_value' ),
+			'array on flat taxonomy'        => array( 'post_tag', 'taxonomy_flat', 'taxonomy', array( 'alpha' ), 'invalid_value' ),
+			'nested hierarchical taxonomy'  => array( 'category', 'taxonomy_hierarchical', 'taxonomy', array( array( 1 ) ), 'invalid_value' ),
+			'non-array multi_select'        => array( '_channels', 'multi_select', 'meta', 'newsletter', 'invalid_multi_select_value' ),
+			'nested multi_select'           => array( '_channels', 'multi_select', 'meta', array( array( 'newsletter' ) ), 'invalid_multi_select_value' ),
+			'unknown multi_select op'       => array( '_channels', 'multi_select', 'meta', array( 'newsletter' ), 'invalid_multi_select_operation', 'replace' ),
+			'disallowed multi_select op'    => array( '_channels', 'multi_select', 'meta', array( 'newsletter' ), 'invalid_multi_select_operation', 'remove', array( 'operations' => array( 'set', 'add' ) ) ),
+			'invalid meta select option'    => array( '_intent', 'select', 'meta', 'steal', 'invalid_option', 'set', array( 'options' => array( 'learn' => 'Learn', 'buy' => 'Buy' ) ) ),
+			'invalid multi_select option'   => array( '_channels', 'multi_select', 'meta', array( 'unknown' ), 'invalid_option', 'set', array( 'options' => array( 'newsletter' => 'Newsletter' ) ) ),
+		);
+	}
+
+	public function test_custom_validate_callback_receives_raw_args_blocks_errors_and_allows_valid_saves(): void {
+		$post_id       = self::factory()->post->create();
+		$received_args = array();
+		$price_def     = $this->field(
+			'_price',
+			'number',
+			'meta',
+			array(
+				'validate' => static function ( mixed $value, int $id, array $def ) use ( &$received_args ): true|WP_Error {
+					$received_args[] = array( $value, $id, $def['key'] ?? '' );
+					return is_numeric( $value ) && (float) $value >= 0
+						? true
+						: new WP_Error( 'invalid_price', 'Invalid.', array( 'status' => 400 ) );
+				},
+			)
+		);
+
+		$error = $this->updater->update( $post_id, '_price', 'meta', '-1', $price_def );
+		self::assertWPError( $error );
+		self::assertSame( 'invalid_price', $error->get_error_code() );
+		self::assertSame( '', get_post_meta( $post_id, '_price', true ) );
+
+		self::assertTrue( $this->updater->update( $post_id, '_price', 'meta', '19.5', $price_def ) );
+		self::assertSame( '19.5', get_post_meta( $post_id, '_price', true ) );
+		self::assertSame(
+			array(
+				array( '-1', $post_id, '_price' ),
+				array( '19.5', $post_id, '_price' ),
+			),
+			$received_args
+		);
+
+		$select_def = $this->field( '_intent', 'select', 'meta', array( 'options' => array( 'learn' => 'Learn', 'buy' => 'Buy' ) ) );
+		self::assertTrue( $this->updater->update( $post_id, '_intent', 'meta', 'buy', $select_def ) );
+		self::assertSame( 'buy', get_post_meta( $post_id, '_intent', true ) );
 	}
 
 	public function test_enforces_post_type_publish_posts_capability_on_post_status(): void {
-		$contributor = self::factory()->user->create( array( 'role' => 'contributor' ) );
-		$post_id     = self::factory()->post->create(
-			array(
-				'post_author' => $contributor,
-				'post_status' => 'draft',
-			)
-		);
-
-		$status_field = array(
-			'name'       => 'Status',
-			'key'        => 'post_status',
-			'type'       => 'select',
-			'field_type' => 'post_field',
-			'default'    => false,
-			'options'    => array(
-				'publish' => 'Published',
-				'draft'   => 'Draft',
-				'pending' => 'Pending',
-				'private' => 'Private',
-			),
+		$contributor  = self::factory()->user->create( array( 'role' => 'contributor' ) );
+		$post_id      = self::factory()->post->create( array( 'post_author' => $contributor, 'post_status' => 'draft' ) );
+		$status_field = $this->field(
+			'post_status',
+			'select',
+			'post_field',
+			array( 'options' => array( 'publish' => 'Pub', 'draft' => 'Draft', 'pending' => 'Pending', 'private' => 'Private' ) )
 		);
 
 		wp_set_current_user( $contributor );
+		self::assertTrue( $this->updater->update( $post_id, 'post_status', 'post_field', 'pending', $status_field ) );
 
-		$pending_result = $this->updater->update( $post_id, 'post_status', 'post_field', 'pending', $status_field );
-		$publish_result = $this->updater->update( $post_id, 'post_status', 'post_field', 'publish', $status_field );
-		$private_result = $this->updater->update( $post_id, 'post_status', 'post_field', 'private', $status_field );
-
-		self::assertTrue( $pending_result );
-		self::assertWPError( $publish_result );
-		self::assertSame( 'forbidden', $publish_result->get_error_code() );
-		self::assertWPError( $private_result );
-		self::assertSame( 'forbidden', $private_result->get_error_code() );
+		foreach ( array( 'publish', 'private' ) as $forbidden_status ) {
+			$res = $this->updater->update( $post_id, 'post_status', 'post_field', $forbidden_status, $status_field );
+			self::assertWPError( $res );
+			self::assertSame( 'forbidden', $res->get_error_code() );
+		}
 		self::assertSame( 'pending', get_post_status( $post_id ) );
 
 		register_post_type(
@@ -488,62 +291,50 @@ final class PostUpdaterIntegrationTest extends WP_UnitTestCase {
 		$book_user->add_cap( 'edit_pwbulk_books' );
 		$book_user->add_cap( 'publish_posts' );
 
-		$book_id = self::factory()->post->create(
-			array(
-				'post_type'   => 'pwbulk_book',
-				'post_author' => $book_editor,
-				'post_status' => 'draft',
-			)
-		);
-
+		$book_id = self::factory()->post->create( array( 'post_type' => 'pwbulk_book', 'post_author' => $book_editor, 'post_status' => 'draft' ) );
 		wp_set_current_user( $book_editor );
 
 		$book_publish = $this->updater->update( $book_id, 'post_status', 'post_field', 'publish', $status_field );
-
 		self::assertWPError( $book_publish );
 		self::assertSame( 'forbidden', $book_publish->get_error_code() );
 		self::assertSame( 'draft', get_post_status( $book_id ) );
 	}
 
 	public function test_enforces_post_type_edit_others_posts_capability_on_post_author(): void {
-		$user_id   = self::factory()->user->create( array( 'role' => 'author' ) );
-		$target_id = self::factory()->user->create( array( 'role' => 'editor' ) );
-		$user      = get_userdata( $user_id );
-		self::assertNotFalse( $user );
+		$author_id     = self::factory()->user->create( array( 'role' => 'author' ) );
+		$target_id     = self::factory()->user->create( array( 'role' => 'editor' ) );
+		$subscriber_id = self::factory()->user->create( array( 'role' => 'subscriber' ) );
+		$post_id       = self::factory()->post->create();
+		$author_field  = $this->field( 'post_author', 'select', 'post_field' );
 
-		// Grant edit_others_posts (for posts) and edit_pages/edit_published_pages,
-		// but intentionally omit edit_others_pages.
+		wp_set_current_user( $author_id );
+		$post_denied = $this->updater->update( $post_id, 'post_author', 'post_field', $target_id, $author_field );
+		self::assertWPError( $post_denied );
+		self::assertSame( 'forbidden', $post_denied->get_error_code() );
+
+		// Editor can reassign to another editable user, but cannot assign a subscriber lacking edit_posts.
+		wp_set_current_user( $target_id );
+		$sub_denied = $this->updater->update( $post_id, 'post_author', 'post_field', $subscriber_id, $author_field );
+		self::assertWPError( $sub_denied );
+		self::assertSame( 'invalid_author', $sub_denied->get_error_code() );
+
+		self::assertTrue( $this->updater->update( $post_id, 'post_author', 'post_field', $author_id, $author_field ) );
+		self::assertSame( $author_id, (int) get_post( $post_id )->post_author );
+
+		// Grant edit_others_posts + edit_pages, but NOT edit_others_pages.
+		$user = get_userdata( $author_id );
+		self::assertNotFalse( $user );
 		$user->add_cap( 'edit_others_posts' );
 		$user->add_cap( 'edit_pages' );
 		$user->add_cap( 'edit_published_pages' );
 
-		$page_id = self::factory()->post->create(
-			array(
-				'post_type'   => 'page',
-				'post_author' => $user_id,
-				'post_status' => 'draft',
-			)
-		);
+		$page_id = self::factory()->post->create( array( 'post_type' => 'page', 'post_author' => $author_id, 'post_status' => 'draft' ) );
+		wp_set_current_user( $author_id );
 
-		wp_set_current_user( $user_id );
-
-		$result = $this->updater->update(
-			$page_id,
-			'post_author',
-			'post_field',
-			$target_id,
-			array(
-				'name'       => 'Author',
-				'key'        => 'post_author',
-				'type'       => 'select',
-				'field_type' => 'post_field',
-				'default'    => false,
-			)
-		);
-
-		self::assertWPError( $result );
-		self::assertSame( 'forbidden', $result->get_error_code() );
-		self::assertSame( $user_id, (int) get_post( $page_id )->post_author );
+		$page_denied = $this->updater->update( $page_id, 'post_author', 'post_field', $target_id, $author_field );
+		self::assertWPError( $page_denied );
+		self::assertSame( 'forbidden', $page_denied->get_error_code() );
+		self::assertSame( $author_id, (int) get_post( $page_id )->post_author );
 	}
 
 	public function test_enforces_taxonomy_assign_terms_capability(): void {
@@ -560,237 +351,23 @@ final class PostUpdaterIntegrationTest extends WP_UnitTestCase {
 				'label'        => 'Restricted Tax',
 				'show_ui'      => true,
 				'hierarchical' => false,
-				'capabilities' => array(
-					'assign_terms' => 'manage_options',
-				),
+				'capabilities' => array( 'assign_terms' => 'manage_options' ),
 			)
 		);
 
 		wp_set_current_user( $subscriber );
-		$cat_denied = $this->updater->update(
-			$post_id,
-			'category',
-			'taxonomy',
-			array( $cat_id ),
-			array(
-				'name'       => 'Categories',
-				'key'        => 'category',
-				'type'       => 'taxonomy_hierarchical',
-				'field_type' => 'taxonomy',
-				'default'    => true,
-			)
-		);
-
-		wp_set_current_user( $editor );
-		$restricted_denied = $this->updater->update(
-			$post_id,
-			'pwbulk_restricted_tax',
-			'taxonomy',
-			'vip',
-			array(
-				'name'       => 'Restricted Tax',
-				'key'        => 'pwbulk_restricted_tax',
-				'type'       => 'taxonomy_flat',
-				'field_type' => 'taxonomy',
-				'default'    => false,
-			)
-		);
-
-		wp_set_current_user( $admin );
-		$restricted_allowed = $this->updater->update(
-			$post_id,
-			'pwbulk_restricted_tax',
-			'taxonomy',
-			'vip',
-			array(
-				'name'       => 'Restricted Tax',
-				'key'        => 'pwbulk_restricted_tax',
-				'type'       => 'taxonomy_flat',
-				'field_type' => 'taxonomy',
-				'default'    => false,
-			)
-		);
-
+		$cat_denied = $this->updater->update( $post_id, 'category', 'taxonomy', array( $cat_id ), $this->field( 'category', 'taxonomy_hierarchical', 'taxonomy' ) );
 		self::assertWPError( $cat_denied );
 		self::assertSame( 'forbidden', $cat_denied->get_error_code() );
+
+		$restricted_field = $this->field( 'pwbulk_restricted_tax', 'taxonomy_flat', 'taxonomy' );
+
+		wp_set_current_user( $editor );
+		$restricted_denied = $this->updater->update( $post_id, 'pwbulk_restricted_tax', 'taxonomy', 'vip', $restricted_field );
 		self::assertWPError( $restricted_denied );
 		self::assertSame( 'forbidden', $restricted_denied->get_error_code() );
-		self::assertTrue( $restricted_allowed );
-	}
 
-	public function test_enforces_options_and_operations_allowlists_on_meta_select_fields(): void {
-		$post_id = self::factory()->post->create();
-
-		$select_def = array(
-			'name'       => 'Intent',
-			'key'        => '_intent',
-			'type'       => 'select',
-			'field_type' => 'meta',
-			'default'    => false,
-			'options'    => array(
-				'learn' => 'Learn',
-				'buy'   => 'Buy',
-			),
-		);
-
-		$invalid_select = $this->updater->update( $post_id, '_intent', 'meta', 'steal', $select_def );
-		$valid_select   = $this->updater->update( $post_id, '_intent', 'meta', 'buy', $select_def );
-
-		$multi_def = array(
-			'name'       => 'Channels',
-			'key'        => '_channels',
-			'type'       => 'multi_select',
-			'field_type' => 'meta',
-			'default'    => false,
-			'operations' => array( 'set', 'add' ),
-			'options'    => array(
-				'newsletter' => 'Newsletter',
-				'social'     => 'Social',
-			),
-		);
-
-		$invalid_multi_option    = $this->updater->update( $post_id, '_channels', 'meta', array( 'unknown' ), $multi_def, 'set' );
-		$disallowed_operation    = $this->updater->update( $post_id, '_channels', 'meta', array( 'newsletter' ), $multi_def, 'remove' );
-		$allowed_multi_operation = $this->updater->update( $post_id, '_channels', 'meta', array( 'social' ), $multi_def, 'add' );
-
-		self::assertWPError( $invalid_select );
-		self::assertSame( 'invalid_option', $invalid_select->get_error_code() );
-		self::assertTrue( $valid_select );
-		self::assertSame( 'buy', get_post_meta( $post_id, '_intent', true ) );
-
-		self::assertWPError( $invalid_multi_option );
-		self::assertSame( 'invalid_option', $invalid_multi_option->get_error_code() );
-		self::assertWPError( $disallowed_operation );
-		self::assertSame( 'invalid_multi_select_operation', $disallowed_operation->get_error_code() );
-		self::assertTrue( $allowed_multi_operation );
-		self::assertSame( array( 'social' ), get_post_meta( $post_id, '_channels', true ) );
-	}
-
-	public function test_rejects_empty_post_date_and_array_payloads_on_scalar_fields(): void {
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'editor' ) ) );
-
-		$post_id = self::factory()->post->create(
-			array(
-				'post_title' => 'Original Title',
-				'post_date'  => '2026-01-15 10:00:00',
-			)
-		);
-
-		$empty_date = $this->updater->update(
-			$post_id,
-			'post_date',
-			'post_field',
-			'',
-			array(
-				'name'       => 'Date',
-				'key'        => 'post_date',
-				'type'       => 'datetime',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
-
-		$whitespace_date = $this->updater->update(
-			$post_id,
-			'post_date',
-			'post_field',
-			'   ',
-			array(
-				'name'       => 'Date',
-				'key'        => 'post_date',
-				'type'       => 'datetime',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
-
-		$array_on_post_title = $this->updater->update(
-			$post_id,
-			'post_title',
-			'post_field',
-			array( 'unexpected' ),
-			array(
-				'name'       => 'Title',
-				'key'        => 'post_title',
-				'type'       => 'text',
-				'field_type' => 'post_field',
-				'default'    => true,
-			)
-		);
-
-		$array_on_scalar_meta = $this->updater->update(
-			$post_id,
-			'_notes',
-			'meta',
-			array( 'unexpected' ),
-			array(
-				'name'       => 'Notes',
-				'key'        => '_notes',
-				'type'       => 'text',
-				'field_type' => 'meta',
-				'default'    => false,
-			)
-		);
-
-		$array_on_flat_tax = $this->updater->update(
-			$post_id,
-			'post_tag',
-			'taxonomy',
-			array( 'alpha' ),
-			array(
-				'name'       => 'Tags',
-				'key'        => 'post_tag',
-				'type'       => 'taxonomy_flat',
-				'field_type' => 'taxonomy',
-				'default'    => true,
-			)
-		);
-
-		$nested_on_hierarchical_tax = $this->updater->update(
-			$post_id,
-			'category',
-			'taxonomy',
-			array( array( 1 ) ),
-			array(
-				'name'       => 'Categories',
-				'key'        => 'category',
-				'type'       => 'taxonomy_hierarchical',
-				'field_type' => 'taxonomy',
-				'default'    => true,
-			)
-		);
-
-		$nested_on_multi_select = $this->updater->update(
-			$post_id,
-			'_channels',
-			'meta',
-			array( array( 'newsletter' ) ),
-			array(
-				'name'       => 'Channels',
-				'key'        => '_channels',
-				'type'       => 'multi_select',
-				'field_type' => 'meta',
-				'default'    => false,
-			)
-		);
-
-		self::assertWPError( $empty_date );
-		self::assertSame( 'invalid_date', $empty_date->get_error_code() );
-		self::assertWPError( $whitespace_date );
-		self::assertSame( 'invalid_date', $whitespace_date->get_error_code() );
-		self::assertSame( '2026-01-15 10:00:00', get_post( $post_id )->post_date );
-
-		self::assertWPError( $array_on_post_title );
-		self::assertSame( 'invalid_value', $array_on_post_title->get_error_code() );
-		self::assertSame( 'Original Title', get_post( $post_id )->post_title );
-
-		self::assertWPError( $array_on_scalar_meta );
-		self::assertSame( 'invalid_value', $array_on_scalar_meta->get_error_code() );
-		self::assertWPError( $array_on_flat_tax );
-		self::assertSame( 'invalid_value', $array_on_flat_tax->get_error_code() );
-		self::assertWPError( $nested_on_hierarchical_tax );
-		self::assertSame( 'invalid_value', $nested_on_hierarchical_tax->get_error_code() );
-		self::assertWPError( $nested_on_multi_select );
-		self::assertSame( 'invalid_multi_select_value', $nested_on_multi_select->get_error_code() );
+		wp_set_current_user( $admin );
+		self::assertTrue( $this->updater->update( $post_id, 'pwbulk_restricted_tax', 'taxonomy', 'vip', $restricted_field ) );
 	}
 }

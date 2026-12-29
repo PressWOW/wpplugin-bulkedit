@@ -1,1026 +1,675 @@
 /**
- * PressWOW Bulk Edit - Auto-save JavaScript.
- *
- * Handles inline field editing with AJAX saves via the WP REST API.
- * Visual feedback: green flash on success, red flash on error.
- *
- * @param {(...args: unknown[]) => unknown} $ jQuery.
+ * PressWOW Bulk Edit - Vanilla ES inline auto-save & editor interactions.
  */
 
-/* global jQuery */
-
-( function ( $ ) {
+( function () {
 	'use strict';
 
-	const settings = window.pwbulkSettings || {};
-	const inFlight = {};
-	let filtersXhr = null;
+	const cfg = window.pwbulkSettings || {};
+	const i18n = cfg.i18n || {};
+	const BLUR_TYPES = new Set( [ 'text', 'url', 'email', 'number' ] );
+	const CHANGE_TYPES = new Set( [
+		'datetime-local',
+		'date',
+		'time',
+		'checkbox',
+	] );
+	const needsJsResize = ! window.CSS?.supports?.( 'field-sizing', 'content' );
 
-	/**
-	 * Fire an in-flight-tracked AJAX save with cell feedback.
-	 *
-	 * @param {string}                          requestKey Unique key for abort tracking (postId_fieldKey).
-	 * @param {Object}                          payload    Request body (will be JSON-stringified).
-	 * @param {jQuery}                          $cell      The <td> that receives success/error classes.
-	 * @param {(...args: unknown[]) => unknown} onSuccess  Called on successful save.
-	 */
-	function saveRequest( requestKey, payload, $cell, onSuccess ) {
-		if ( inFlight[ requestKey ] ) {
-			inFlight[ requestKey ].abort();
+	const inFlight = new Map();
+	const origVals = new WeakMap();
+	const curVals = new WeakMap();
+	const recCache = new WeakMap();
+	let filterAc = null;
+	let openPanel = null;
+	let openScrollX = null;
+
+	window.__pwbulkController?.abort();
+	const ac = new AbortController();
+	window.__pwbulkController = ac;
+	const { signal } = ac;
+
+	const on = ( type, fn, opts ) =>
+		document.addEventListener( type, fn, { signal, ...opts } );
+	const q = ( root, sel ) => root.querySelector( sel );
+	const qa = ( root, sel ) => Array.from( root.querySelectorAll( sel ) );
+	const cls = ( node, name ) => node?.classList?.contains( name );
+
+	const isField = ( node ) => cls( node, 'pwbulk-field' );
+	const isBlurField = ( node ) =>
+		isField( node ) &&
+		( node.tagName === 'TEXTAREA' || BLUR_TYPES.has( node.type ) );
+	const isChangeField = ( node ) =>
+		isField( node ) &&
+		( node.tagName === 'SELECT' || CHANGE_TYPES.has( node.type ) );
+
+	const cached = ( map, key, init ) => {
+		if ( ! map.has( key ) ) {
+			map.set( key, init() );
 		}
+		return map.get( key );
+	};
 
-		$cell.removeClass( 'pwbulk-field--success pwbulk-field--error' );
+	const parseJson = ( raw, fallback = null ) => {
+		try {
+			return JSON.parse( raw );
+		} catch {
+			return fallback;
+		}
+	};
 
-		inFlight[ requestKey ] = $.ajax( {
-			url: settings.restUrl + 'update',
-			method: 'POST',
-			headers: {
-				'X-WP-Nonce': settings.nonce,
-			},
-			data: JSON.stringify( payload ),
-			contentType: 'application/json',
-			success() {
-				onSuccess();
-				$cell.addClass( 'pwbulk-field--success' );
-				setTimeout( function () {
-					$cell.removeClass( 'pwbulk-field--success' );
-				}, 1500 );
-			},
-			error( xhr, status ) {
-				if ( 'abort' === status ) {
-					return;
-				}
-				$cell.addClass( 'pwbulk-field--error' );
-				setTimeout( function () {
-					$cell.removeClass( 'pwbulk-field--error' );
-				}, 3000 );
-			},
-			complete() {
-				delete inFlight[ requestKey ];
-			},
+	const eq = ( a, b ) =>
+		Array.isArray( a ) &&
+		Array.isArray( b ) &&
+		a.length === b.length &&
+		a.every( ( v, i ) => v === b[ i ] );
+
+	const uniq = ( list ) => [
+		...new Set(
+			( list || [] ).map( ( v ) => String( v || '' ) ).filter( Boolean )
+		),
+	];
+
+	const el = ( tag, className, ...kids ) => {
+		const node = document.createElement( tag );
+		if ( className ) {
+			node.className = className;
+		}
+		if ( kids.length ) {
+			node.append( ...kids );
+		}
+		return node;
+	};
+
+	const hidden = ( name, value ) =>
+		Object.assign( el( 'input' ), { type: 'hidden', name, value } );
+
+	const labelOf = ( input ) =>
+		input.closest( 'label' )?.textContent.trim() || input.value;
+
+	const fieldVal = ( node, initial ) => {
+		if ( node.type === 'checkbox' ) {
+			const checked = initial ? node.defaultChecked : node.checked;
+			return checked ? '1' : '0';
+		}
+		if ( initial && node.tagName === 'SELECT' ) {
+			const def = Array.from( node.options ).find(
+				( o ) => o.defaultSelected
+			);
+			return def ? def.value : ( node.options[ 0 ]?.value ?? '' );
+		}
+		return initial ? node.defaultValue : node.value;
+	};
+
+	async function api( path, opts = {} ) {
+		const res = await fetch( cfg.restUrl + path, {
+			...opts,
+			headers: { 'X-WP-Nonce': cfg.nonce || '', ...opts.headers },
 		} );
+		if ( ! res.ok ) {
+			throw new Error( String( res.status ) );
+		}
+		return res.json();
 	}
 
-	/**
-	 * Save a standard field (text, textarea, select, date, etc.).
-	 *
-	 * @param {HTMLElement} el The form element.
-	 */
-	function saveField( el ) {
-		const $el = $( el );
-		let value = $el.val();
+	function flash( td, name, ms ) {
+		if ( td ) {
+			td.classList.add( name );
+			setTimeout( () => td.classList.remove( name ), ms );
+		}
+	}
 
-		// Strip linebreaks from single-line textareas before saving.
-		if ( $el.hasClass( 'pwbulk-field--singleline' ) ) {
+	async function save( node, value, onOk, extra ) {
+		const { postId, fieldKey, fieldType } = node.dataset;
+		const key = `${ postId }_${ fieldKey }`;
+		const td = node.closest( 'td' );
+
+		inFlight.get( key )?.abort();
+		const ctrl = new AbortController();
+		inFlight.set( key, ctrl );
+		td?.classList.remove( 'pwbulk-field--success', 'pwbulk-field--error' );
+
+		try {
+			await api( 'update', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify( {
+					post_id: Number( postId ),
+					field_key: fieldKey,
+					field_type: fieldType,
+					value,
+					...extra,
+				} ),
+				signal: ctrl.signal,
+			} );
+			onOk();
+			flash( td, 'pwbulk-field--success', 1500 );
+		} catch ( err ) {
+			if ( err?.name !== 'AbortError' ) {
+				flash( td, 'pwbulk-field--error', 3000 );
+			}
+		} finally {
+			if ( inFlight.get( key ) === ctrl ) {
+				inFlight.delete( key );
+			}
+		}
+	}
+
+	function updateCharRec( node ) {
+		const rec = q(
+			node.parentElement || document,
+			'.pwbulk-field__extras .pwbulk-character-recommendation'
+		);
+		const buckets = rec
+			? cached( recCache, node, () =>
+					parseJson( node.dataset.characterRecommendations )
+				)
+			: null;
+		if ( ! buckets ) {
+			return;
+		}
+
+		const n = String( node.value || '' ).length;
+		const hit = Object.entries( buckets ).find(
+			( [ , ranges ] ) =>
+				Array.isArray( ranges ) &&
+				ranges.some(
+					( [ lo, hi ] ) => n >= lo && ( hi === null || n <= hi )
+				)
+		)?.[ 0 ];
+
+		rec.classList.remove(
+			'pwbulk-character-recommendation--red',
+			'pwbulk-character-recommendation--yellow',
+			'pwbulk-character-recommendation--green'
+		);
+		const cur = q( rec, '.pwbulk-character-recommendation__current' );
+		if ( cur ) {
+			cur.textContent = String( n );
+		}
+		if ( hit ) {
+			rec.classList.add( 'pwbulk-character-recommendation--' + hit );
+		}
+	}
+
+	function onFieldInput( node ) {
+		if ( needsJsResize && node.tagName === 'TEXTAREA' ) {
+			node.style.height = 'auto';
+			node.style.height = node.scrollHeight + 'px';
+		}
+		if ( node.hasAttribute( 'data-character-recommendations' ) ) {
+			updateCharRec( node );
+		}
+	}
+
+	function saveField( node ) {
+		let value = fieldVal( node, false );
+		if ( cls( node, 'pwbulk-field--singleline' ) ) {
 			value = value
 				.replace( /[\r\n]+/g, ' ' )
 				.replace( /\s{2,}/g, ' ' )
 				.trim();
-			if ( value !== $el.val() ) {
-				$el.val( value );
-				autoResize( el );
-				updateCharacterRecommendation( el );
+			if ( value !== node.value ) {
+				node.value = value;
+				onFieldInput( node );
 			}
 		}
-
-		// For checkboxes, get checked state.
-		if ( 'checkbox' === $el.attr( 'type' ) ) {
-			value = $el.is( ':checked' ) ? '1' : '0';
-		}
-
-		// Skip if value hasn't changed.
-		if ( $el.data( 'pwbulk-original' ) === value ) {
-			return;
-		}
-
-		const postId = $el.data( 'post-id' );
-		const fieldKey = $el.data( 'field-key' );
-		const fieldType = $el.data( 'field-type' );
-		const $cell = $el.closest( 'td' );
-
-		saveRequest(
-			postId + '_' + fieldKey,
-			{
-				post_id: postId,
-				field_key: fieldKey,
-				field_type: fieldType,
-				value,
-			},
-			$cell,
-			function () {
-				$el.data( 'pwbulk-original', value );
-			}
-		);
-	}
-
-	/**
-	 * Save a hierarchical taxonomy field (checkbox dropdown).
-	 *
-	 * @param {HTMLElement} checkbox The changed checkbox element.
-	 */
-	function saveTaxonomyField( checkbox ) {
-		const $dropdown = $( checkbox ).closest( '.pwbulk-taxonomy-dropdown' );
-
-		// Collect checked term IDs and names in a single pass.
-		const termIds = [];
-		const names = [];
-		$dropdown.find( 'input:checked' ).each( function () {
-			termIds.push( parseInt( $( this ).val(), 10 ) );
-			names.push( $( this ).closest( 'label' ).text().trim() );
-		} );
-
-		// Update the trigger label.
-		$dropdown
-			.find( '.pwbulk-taxonomy-dropdown__label' )
-			.text( names.length > 0 ? names.join( ', ' ) : '\u2014' );
-
-		// Skip if value hasn't changed from original (undefined original means first interaction — allow save).
-		const original = $dropdown.data( 'pwbulk-original' );
 		if (
-			original &&
-			termIds.length === original.length &&
-			termIds.every( function ( id, i ) {
-				return id === original[ i ];
-			} )
+			cached( origVals, node, () => fieldVal( node, true ) ) === value
 		) {
 			return;
 		}
-
-		const postId = $dropdown.data( 'post-id' );
-		const fieldKey = $dropdown.data( 'field-key' );
-		const $cell = $dropdown.closest( 'td' );
-
-		saveRequest(
-			postId + '_' + fieldKey,
-			{
-				post_id: postId,
-				field_key: fieldKey,
-				field_type: 'taxonomy',
-				value: termIds,
-			},
-			$cell,
-			function () {
-				$dropdown.data( 'pwbulk-original', termIds.slice() );
-			}
-		);
+		save( node, value, () => origVals.set( node, value ) );
 	}
 
-	function arrayEquals( left, right ) {
-		const a = Array.isArray( left ) ? left.slice() : [];
-		const b = Array.isArray( right ) ? right.slice() : [];
-
-		if ( a.length !== b.length ) {
-			return false;
+	function onFieldChange( node ) {
+		onFieldInput( node );
+		if ( isChangeField( node ) ) {
+			saveField( node );
 		}
+	}
 
-		return a.every( function ( value, index ) {
-			return value === b[ index ];
+	// Unified Popover Dropdowns (Taxonomy & Multi-Select)
+
+	const ddInputs = ( dd ) =>
+		qa( dd, '.pwbulk-dropdown__item input[type="checkbox"]' );
+
+	const ddOp = ( dd ) =>
+		q( dd, '.pwbulk-dropdown__operation' )?.value ||
+		dd.dataset.operation ||
+		'set';
+
+	const ddCurrent = ( dd ) =>
+		cached( curVals, dd, () =>
+			uniq(
+				ddInputs( dd )
+					.filter( ( i ) => i.defaultChecked )
+					.map( ( i ) => i.value )
+			)
+		);
+
+	function setTriggerLabel( dd, labels ) {
+		const text = labels.length
+			? labels.join( ', ' )
+			: dd.dataset.emptyLabel || '\u2014';
+		const lbl = q( dd, '.pwbulk-dropdown__label' );
+		const btn = q( dd, '.pwbulk-dropdown__trigger' );
+		if ( lbl ) {
+			lbl.textContent = text;
+		}
+		if ( btn ) {
+			btn.title = text;
+		}
+	}
+
+	function resetMultiSelect( dd ) {
+		const op = ddOp( dd );
+		const cur = ddCurrent( dd );
+		const checked = new Set( op === 'set' ? cur : [] );
+
+		origVals.set( dd, op === 'set' ? cur.slice() : [] );
+		ddInputs( dd ).forEach( ( i ) => {
+			const has = cur.includes( i.value );
+			const dis = ( op === 'add' && has ) || ( op === 'remove' && ! has );
+			i.disabled = dis;
+			i.checked = ! dis && checked.has( i.value );
 		} );
 	}
 
-	function uniqueStringArray( values ) {
-		const result = [];
-		const seen = {};
+	function saveDropdown( box ) {
+		const dd = box.closest( '.pwbulk-dropdown' );
+		if ( ! dd ) {
+			return;
+		}
+		const inputs = ddInputs( dd );
+		const checked = inputs.filter( ( i ) => i.checked );
 
-		( Array.isArray( values ) ? values : [] ).forEach( function ( value ) {
-			const normalized = String( value || '' );
-
-			if ( ! normalized.length || seen[ normalized ] ) {
-				return;
-			}
-
-			seen[ normalized ] = true;
-			result.push( normalized );
-		} );
-
-		return result;
-	}
-
-	function getMultiSelectCheckedValues( $dropdown ) {
-		const values = [];
-
-		$dropdown
-			.find( '.pwbulk-multi-select__item input:checked' )
-			.each( function () {
-				values.push( String( $( this ).val() ) );
-			} );
-
-		return uniqueStringArray( values );
-	}
-
-	function getMultiSelectCurrentValues( $dropdown ) {
-		const current = $dropdown.data( 'pwbulk-current-values' );
-		return Array.isArray( current ) ? current.slice() : [];
-	}
-
-	function setMultiSelectCheckedValues( $dropdown, values ) {
-		const selected = uniqueStringArray( values );
-
-		$dropdown.find( '.pwbulk-multi-select__item input' ).each( function () {
-			$( this ).prop(
-				'checked',
-				selected.indexOf( String( $( this ).val() ) ) !== -1
+		if ( dd.dataset.fieldType === 'taxonomy' ) {
+			const toIds = ( list ) =>
+				list.map( ( i ) => Number.parseInt( i.value, 10 ) );
+			const ids = toIds( checked );
+			const prev = cached( origVals, dd, () =>
+				toIds( inputs.filter( ( i ) => i.defaultChecked ) )
 			);
-		} );
-	}
-
-	function updateMultiSelectTrigger( $dropdown ) {
-		const current = getMultiSelectCurrentValues( $dropdown );
-		const labelMap = {};
-		const emptyLabel = $dropdown.data( 'empty-label' ) || '\u2014';
-
-		$dropdown.find( '.pwbulk-multi-select__item input' ).each( function () {
-			labelMap[ String( $( this ).val() ) ] = $( this )
-				.closest( 'label' )
-				.text()
-				.trim();
-		} );
-
-		const label = current.length
-			? current
-					.map( function ( value ) {
-						return labelMap[ value ] || value;
-					} )
-					.join( ', ' )
-			: emptyLabel;
-
-		$dropdown.find( '.pwbulk-multi-select__label' ).text( label );
-		$dropdown
-			.find( '.pwbulk-multi-select__trigger' )
-			.attr( 'title', label );
-	}
-
-	function updateMultiSelectAvailability( $dropdown ) {
-		const operation = String(
-			$dropdown.find( '.pwbulk-multi-select__operation' ).val() || 'set'
-		);
-		const current = getMultiSelectCurrentValues( $dropdown );
-
-		$dropdown.find( '.pwbulk-multi-select__item input' ).each( function () {
-			const $input = $( this );
-			const value = String( $input.val() );
-			let disabled = false;
-
-			if ( 'add' === operation ) {
-				disabled = current.indexOf( value ) !== -1;
-			} else if ( 'remove' === operation ) {
-				disabled = current.indexOf( value ) === -1;
+			setTriggerLabel( dd, checked.map( labelOf ) );
+			if ( ! eq( prev, ids ) ) {
+				save( dd, ids, () => origVals.set( dd, ids ) );
 			}
-
-			if ( disabled ) {
-				$input.prop( 'checked', false );
-			}
-
-			$input.prop( 'disabled', disabled );
-		} );
-	}
-
-	function resetMultiSelectSelection( $dropdown ) {
-		const operation = String(
-			$dropdown.find( '.pwbulk-multi-select__operation' ).val() || 'set'
-		);
-		const current = getMultiSelectCurrentValues( $dropdown );
-
-		if ( 'set' === operation ) {
-			setMultiSelectCheckedValues( $dropdown, current );
-			$dropdown.data( 'pwbulk-original', current.slice() );
-		} else {
-			setMultiSelectCheckedValues( $dropdown, [] );
-			$dropdown.data( 'pwbulk-original', [] );
-		}
-
-		updateMultiSelectAvailability( $dropdown );
-	}
-
-	function saveMultiSelectField( checkbox ) {
-		const $dropdown = $( checkbox ).closest( '.pwbulk-multi-select' );
-		const selected = getMultiSelectCheckedValues( $dropdown );
-		const original = Array.isArray( $dropdown.data( 'pwbulk-original' ) )
-			? $dropdown.data( 'pwbulk-original' ).slice()
-			: [];
-
-		if ( arrayEquals( original, selected ) ) {
 			return;
 		}
 
-		const operation = String(
-			$dropdown.find( '.pwbulk-multi-select__operation' ).val() || 'set'
+		const op = ddOp( dd );
+		const sel = uniq( checked.map( ( i ) => i.value ) );
+		const cur = ddCurrent( dd ).slice();
+		const orig = cached( origVals, dd, () =>
+			op === 'set' ? cur.slice() : []
 		);
-
-		if ( 'set' !== operation && 0 === selected.length ) {
+		if ( eq( orig, sel ) || ( op !== 'set' && ! sel.length ) ) {
 			return;
 		}
 
-		const postId = $dropdown.data( 'post-id' );
-		const fieldKey = $dropdown.data( 'field-key' );
-		const $cell = $dropdown.closest( 'td' );
-		const current = getMultiSelectCurrentValues( $dropdown );
-
-		saveRequest(
-			postId + '_' + fieldKey,
-			{
-				post_id: postId,
-				field_key: fieldKey,
-				field_type: 'meta',
-				value: selected,
-				operation,
+		save(
+			dd,
+			sel,
+			() => {
+				let next = cur.filter( ( v ) => ! sel.includes( v ) );
+				if ( op === 'set' ) {
+					next = sel;
+				} else if ( op === 'add' ) {
+					next = uniq( cur.concat( sel ) );
+				}
+				curVals.set( dd, next );
+				const map = Object.fromEntries(
+					inputs.map( ( i ) => [ i.value, labelOf( i ) ] )
+				);
+				setTriggerLabel(
+					dd,
+					next.map( ( v ) => map[ v ] || v )
+				);
+				resetMultiSelect( dd );
 			},
-			$cell,
-			function () {
-				let nextCurrent = current.slice();
-
-				if ( 'set' === operation ) {
-					nextCurrent = selected.slice();
-				} else if ( 'add' === operation ) {
-					nextCurrent = uniqueStringArray(
-						nextCurrent.concat( selected )
-					);
-				} else {
-					nextCurrent = nextCurrent.filter( function ( value ) {
-						return selected.indexOf( value ) === -1;
-					} );
-				}
-
-				$dropdown.data( 'pwbulk-current-values', nextCurrent );
-				updateMultiSelectTrigger( $dropdown );
-				resetMultiSelectSelection( $dropdown );
-			}
+			{ operation: op }
 		);
 	}
 
-	// -----------------------------------------------
-	// Auto-Resize Textareas
-	// -----------------------------------------------
-
-	/**
-	 * Auto-resize a textarea to fit its content.
-	 *
-	 * @param {HTMLTextAreaElement} el The textarea element.
-	 */
-	function autoResize( el ) {
-		el.style.height = 'auto';
-		el.style.height = el.scrollHeight + 'px';
-	}
-
-	function parseCharacterRecommendations( el ) {
-		const $el = $( el );
-		const cached = $el.data( 'pwbulk-character-recommendations' );
-		let parsed;
-
-		if ( cached ) {
-			return cached;
-		}
-
-		const rawData = $el.attr( 'data-character-recommendations' );
-
-		if ( ! rawData ) {
-			return null;
-		}
-
-		try {
-			parsed = JSON.parse( rawData );
-		} catch {
-			return null;
-		}
-
-		$el.data( 'pwbulk-character-recommendations', parsed );
-
-		return parsed;
-	}
-
-	function matchesCharacterRecommendationRule( count, rule ) {
-		if ( ! rule || ! rule.operator ) {
-			return false;
-		}
-
-		switch ( rule.operator ) {
-			case 'lt':
-				return count < rule.value;
-			case 'lte':
-				return count <= rule.value;
-			case 'gt':
-				return count > rule.value;
-			case 'gte':
-				return count >= rule.value;
-			case 'eq':
-				return count === rule.value;
-			case 'between':
-				return count >= rule.min && count <= rule.max;
-			default:
-				return false;
-		}
-	}
-
-	function getCharacterRecommendationBucket( recommendations, count ) {
-		const buckets =
-			recommendations && recommendations.buckets
-				? recommendations.buckets
-				: {};
-		const bucketNames = Object.keys( buckets );
-		let i;
-		let j;
-		let rules;
-
-		for ( i = 0; i < bucketNames.length; i++ ) {
-			rules = Array.isArray( buckets[ bucketNames[ i ] ] )
-				? buckets[ bucketNames[ i ] ]
-				: [];
-
-			for ( j = 0; j < rules.length; j++ ) {
-				if ( matchesCharacterRecommendationRule( count, rules[ j ] ) ) {
-					return bucketNames[ i ];
-				}
-			}
-		}
-
-		return '';
-	}
-
-	function updateCharacterRecommendation( el ) {
-		const $el = $( el );
-		const recommendations = parseCharacterRecommendations( el );
-		const $counter = $el
-			.siblings( '.pwbulk-field__extras' )
-			.find( '.pwbulk-character-recommendation' )
-			.first();
-		if ( ! recommendations || ! $counter.length ) {
-			return;
-		}
-
-		const value = String( $el.val() || '' );
-		const count = value.length;
-		const bucket = getCharacterRecommendationBucket(
-			recommendations,
-			count
-		);
-
-		$counter
-			.removeClass(
-				'pwbulk-character-recommendation--red pwbulk-character-recommendation--yellow pwbulk-character-recommendation--green'
-			)
-			.find( '.pwbulk-character-recommendation__current' )
-			.text( count );
-
-		if ( bucket ) {
-			$counter.addClass( 'pwbulk-character-recommendation--' + bucket );
-		}
-	}
-
-	function initCharacterRecommendations() {
-		$( '.pwbulk-field[data-character-recommendations]' ).each( function () {
-			updateCharacterRecommendation( this );
-		} );
-	}
-
-	/**
-	 * Initialize auto-resize for all textareas on the page.
-	 */
-	function initAutoResize() {
-		$( 'textarea.pwbulk-field' ).each( function () {
-			autoResize( this );
-		} );
-	}
-
-	// -----------------------------------------------
-	// Event Bindings
-	// -----------------------------------------------
-
-	// Auto-save on blur for text inputs and textareas.
-	$( document ).on(
-		'blur',
-		'.pwbulk-field[type="text"], .pwbulk-field[type="url"], .pwbulk-field[type="email"], .pwbulk-field[type="number"], textarea.pwbulk-field',
-		function () {
-			saveField( this );
-		}
-	);
-
-	// Auto-save on change for selects, dates, checkboxes.
-	$( document ).on(
-		'change',
-		'select.pwbulk-field, input[type="datetime-local"].pwbulk-field, input[type="date"].pwbulk-field, input[type="time"].pwbulk-field, input[type="checkbox"].pwbulk-field',
-		function () {
-			saveField( this );
-		}
-	);
-
-	// Save hierarchical taxonomy on checkbox change.
-	$( document ).on(
-		'change',
-		'.pwbulk-taxonomy-dropdown__item input[type="checkbox"]',
-		function () {
-			saveTaxonomyField( this );
-		}
-	);
-
-	$( document ).on(
-		'change',
-		'.pwbulk-multi-select__item input[type="checkbox"]',
-		function () {
-			saveMultiSelectField( this );
-		}
-	);
-
-	$( document ).on( 'change', '.pwbulk-multi-select__operation', function () {
-		resetMultiSelectSelection(
-			$( this ).closest( '.pwbulk-multi-select' )
-		);
-	} );
-
-	// -----------------------------------------------
-	// Field Toggle Panel
-	// -----------------------------------------------
-
-	$( document ).on( 'click', '.pwbulk-field-toggle__header', function () {
-		const $header = $( this );
-		const $toggle = $header.closest( '.pwbulk-field-toggle' );
-		$toggle.toggleClass( 'pwbulk-field-toggle--open' );
-		$header.attr(
-			'aria-expanded',
-			$toggle.hasClass( 'pwbulk-field-toggle--open' ) ? 'true' : 'false'
-		);
-	} );
-
-	// -----------------------------------------------
-	// Taxonomy & Multi-Select Dropdown Toggle
-	// -----------------------------------------------
-
-	let openWrapScrollLeft = null;
-
-	function resetDropdownPanelStyles( $dropdowns ) {
-		$dropdowns
-			.find(
-				'.pwbulk-taxonomy-dropdown__panel, .pwbulk-multi-select__panel'
-			)
-			.css( {
-				position: '',
-				top: '',
-				bottom: '',
-				left: '',
-				minWidth: '',
-				zIndex: '',
-			} );
-		$dropdowns
-			.find(
-				'.pwbulk-taxonomy-dropdown__trigger, .pwbulk-multi-select__trigger'
-			)
-			.attr( 'aria-expanded', 'false' );
-	}
-
-	function closeAllDropdowns( $except ) {
-		let $open = $(
-			'.pwbulk-taxonomy-dropdown--open, .pwbulk-multi-select--open'
-		);
-		if ( $except && $except.length ) {
-			$open = $open.not( $except );
-		}
-		if ( ! $open.length ) {
-			return;
-		}
-		$open.removeClass(
-			'pwbulk-taxonomy-dropdown--open pwbulk-multi-select--open'
-		);
-		resetDropdownPanelStyles( $open );
-		if ( ! $except || ! $except.length ) {
-			openWrapScrollLeft = null;
-		}
-	}
-
-	function positionDropdownPanel( $trigger, $panel ) {
-		const triggerEl = $trigger.get( 0 );
-		const panelEl = $panel.get( 0 );
-		if ( ! triggerEl || ! panelEl ) {
-			return;
-		}
-
-		const rect = triggerEl.getBoundingClientRect();
+	function positionPopover( panel ) {
+		const rect = q(
+			panel.closest( '.pwbulk-dropdown' ) || panel,
+			'.pwbulk-dropdown__trigger'
+		)?.getBoundingClientRect();
 		if ( ! rect || rect.width <= 0 || rect.height <= 0 ) {
 			return;
 		}
-
-		const panelWidth = Math.max(
-			200,
-			panelEl.offsetWidth || 0,
-			Math.round( rect.width )
-		);
-		const clampedLeft = Math.max(
+		const minW = Math.max( 200, Math.round( rect.width ) );
+		const w = Math.max( minW, panel.offsetWidth || 0 );
+		const below = window.innerHeight - rect.bottom;
+		const flip = below < 220 && rect.top > below;
+		const left = Math.max(
 			8,
-			Math.min(
-				Math.round( rect.left ),
-				window.innerWidth - panelWidth - 8
-			)
+			Math.min( Math.round( rect.left ), window.innerWidth - w - 8 )
 		);
-		const spaceBelow = window.innerHeight - rect.bottom;
-		const cssProps = {
-			position: 'fixed',
-			left: clampedLeft + 'px',
-			minWidth: Math.max( 200, Math.round( rect.width ) ) + 'px',
-			zIndex: 10000,
-		};
 
-		if ( spaceBelow < 220 && rect.top > spaceBelow ) {
-			cssProps.bottom =
-				Math.round( window.innerHeight - rect.top + 2 ) + 'px';
-			cssProps.top = 'auto';
-		} else {
-			cssProps.top = Math.round( rect.bottom + 2 ) + 'px';
-			cssProps.bottom = 'auto';
-		}
-
-		$panel.css( cssProps );
+		Object.assign( panel.style, {
+			left: left + 'px',
+			minWidth: minW + 'px',
+			top: flip ? 'auto' : Math.round( rect.bottom + 2 ) + 'px',
+			bottom: flip
+				? Math.round( window.innerHeight - rect.top + 2 ) + 'px'
+				: 'auto',
+		} );
 	}
 
-	function handleDropdownToggle(
-		e,
-		$trigger,
-		dropdownSelector,
-		openClass,
-		panelSelector
-	) {
-		e.stopPropagation();
-		const $dropdown = $trigger.closest( dropdownSelector );
-		const $panel = $dropdown.find( panelSelector ).first();
+	// Filters & Quick View
 
-		closeAllDropdowns( $dropdown );
-
-		$dropdown.toggleClass( openClass );
-		const isOpen = $dropdown.hasClass( openClass );
-		$trigger.attr( 'aria-expanded', isOpen ? 'true' : 'false' );
-
-		if ( isOpen ) {
-			const $wrap = $dropdown.closest( '.pwbulk-table-wrap' );
-			openWrapScrollLeft = $wrap.length ? $wrap.scrollLeft() : null;
-			positionDropdownPanel( $trigger, $panel );
-		} else {
-			openWrapScrollLeft = null;
-			resetDropdownPanelStyles( $dropdown );
+	function onTaxFilter( sel ) {
+		const form = sel.closest( 'form' );
+		if ( ! form ) {
+			return;
 		}
-	}
-
-	$( document ).on(
-		'click',
-		'.pwbulk-taxonomy-dropdown__trigger',
-		function ( e ) {
-			handleDropdownToggle(
-				e,
-				$( this ),
-				'.pwbulk-taxonomy-dropdown',
-				'pwbulk-taxonomy-dropdown--open',
-				'.pwbulk-taxonomy-dropdown__panel'
-			);
-		}
-	);
-
-	$( document ).on( 'click', '.pwbulk-multi-select__trigger', function ( e ) {
-		handleDropdownToggle(
-			e,
-			$( this ),
-			'.pwbulk-multi-select',
-			'pwbulk-multi-select--open',
-			'.pwbulk-multi-select__panel'
+		qa( form, 'input[name="taxonomy"], input[name="term"]' ).forEach(
+			( n ) => n.remove()
 		);
-	} );
 
-	// Prevent clicks inside the dropdown panel from closing it.
-	$( document ).on(
-		'click',
-		'.pwbulk-taxonomy-dropdown__panel',
-		function ( e ) {
-			e.stopPropagation();
-		}
-	);
-
-	$( document ).on( 'click', '.pwbulk-multi-select__panel', function ( e ) {
-		e.stopPropagation();
-	} );
-
-	// Close taxonomy dropdowns when clicking outside.
-	$( document ).on( 'click', function () {
-		closeAllDropdowns();
-	} );
-
-	// -----------------------------------------------
-	// Taxonomy Filter Form Enhancement
-	// -----------------------------------------------
-
-	// When a taxonomy filter select changes, update the hidden taxonomy field.
-	$( document ).on(
-		'change',
-		'.pwbulk-filters__taxonomy-select',
-		function () {
-			const $select = $( this );
-			const taxonomy = $select.data( 'taxonomy' );
-			const value = $select.val();
-			const $form = $select.closest( 'form' );
-
-			// Remove existing taxonomy/term hidden fields.
-			$form.find( 'input[name="taxonomy"], input[name="term"]' ).remove();
-
-			if ( value ) {
-				// Clear other taxonomy selects.
-				$form
-					.find( '.pwbulk-filters__taxonomy-select' )
-					.not( $select )
-					.each( function () {
-						$( this ).val( '' );
-						$( this ).removeAttr( 'name' );
-					} );
-
-				// Set this select as the active one.
-				$select.attr( 'name', 'term' );
-
-				// Add hidden taxonomy field.
-				$form.append(
-					$( '<input>', {
-						type: 'hidden',
-						name: 'taxonomy',
-						value: taxonomy,
-					} )
-				);
-			} else {
-				$select.removeAttr( 'name' );
-			}
-		}
-	);
-
-	// -----------------------------------------------
-	// Post Type Filter — refresh the filter row on change
-	// -----------------------------------------------
-
-	// Changing the post type refreshes only the filter row (its taxonomies,
-	// parent dropdown, and month list) for the newly selected type. The results
-	// table stays untouched until "Apply Filters" is pressed. Universal filters
-	// (status, language) carry over; type-specific filters reset server-side.
-	$( document ).on( 'change', '#pwbulk-post-type', function () {
-		const $select = $( this );
-		const $filters = $select.closest( '.pwbulk-filters' );
-		const $form = $select.closest( 'form' );
-		const postType = $select.val();
-		const status = $form.find( 'select[name="post_status"]' ).val() || '';
-		const language = $form.find( 'select[name="pwbulk_lang"]' ).val() || '';
-
-		// Carry the current column selection across the switch. "fields" is the
-		// active columns; "known_fields" is every column that existed for the
-		// previous type, so the server can keep deselected columns off while
-		// letting columns new to the new type use their own default.
-		const fields = $form
-			.find( 'input[name="fields[]"]' )
-			.map( function () {
-				return this.value;
-			} )
-			.get();
-		const knownFields = $form
-			.find( 'input[name="known_fields[]"]' )
-			.map( function () {
-				return this.value;
-			} )
-			.get();
-
-		// Keep the field-toggle form's post type and known_fields[] in sync so a
-		// later "Update Columns" submit targets the newly selected type.
-		const $toggleForm = $( '.pwbulk-field-toggle__form' );
-		$toggleForm.find( 'input[name="pwbulk_type"]' ).val( postType );
-		$toggleForm.find( 'input[name="known_fields[]"]' ).remove();
-		knownFields.forEach( function ( fieldKey ) {
-			$toggleForm.append(
-				$( '<input>', {
-					type: 'hidden',
-					name: 'known_fields[]',
-					value: fieldKey,
-				} )
-			);
-		} );
-
-		if ( filtersXhr ) {
-			filtersXhr.abort();
-		}
-
-		$filters.addClass( 'pwbulk-filters--loading' );
-
-		const currentXhr = $.ajax( {
-			url: settings.restUrl + 'filters',
-			method: 'GET',
-			headers: { 'X-WP-Nonce': settings.nonce },
-			data: {
-				pwbulk_type: postType,
-				post_status: status,
-				pwbulk_lang: language,
-				fields,
-				known_fields: knownFields,
-			},
-			success( response ) {
-				if ( filtersXhr !== currentXhr ) {
-					return;
+		if ( sel.value ) {
+			qa( form, '.pwbulk-filters__taxonomy-select' ).forEach( ( o ) => {
+				if ( o !== sel ) {
+					o.value = '';
+					o.removeAttribute( 'name' );
 				}
-
-				if ( response && 'string' === typeof response.html ) {
-					$filters.html( response.html );
-					$filters.find( '#pwbulk-post-type' ).trigger( 'focus' );
-				}
-			},
-			complete() {
-				if ( filtersXhr === currentXhr ) {
-					filtersXhr = null;
-					$filters.removeClass( 'pwbulk-filters--loading' );
-				}
-			},
-		} );
-
-		filtersXhr = currentXhr;
-	} );
-
-	// -----------------------------------------------
-	// Textarea Auto-Resize
-	// -----------------------------------------------
-
-	$( document ).on( 'input change', 'textarea.pwbulk-field', function () {
-		autoResize( this );
-	} );
-
-	$( document ).on(
-		'input change',
-		'.pwbulk-field[data-character-recommendations]',
-		function () {
-			updateCharacterRecommendation( this );
-		}
-	);
-
-	// -----------------------------------------------
-	// Single-line Textarea Enforcement
-	// -----------------------------------------------
-
-	// Prevent Enter key from inserting newlines in single-line textareas.
-	$( document ).on( 'keydown', '.pwbulk-field--singleline', function ( e ) {
-		if ( 13 === e.which ) {
-			e.preventDefault();
-			$( this ).trigger( 'blur' );
-		}
-	} );
-
-	// -----------------------------------------------
-	// Quick View
-	// -----------------------------------------------
-
-	function createQuickViewCloseButton() {
-		return $( '<button>', {
-			type: 'button',
-			class: 'pwbulk-quick-view__close',
-		} )
-			.attr( 'aria-label', String( settings.i18n?.quickViewClose || '' ) )
-			.text( '\u00d7' );
-	}
-
-	$( document ).on( 'click', '.pwbulk-quick-view-trigger', function ( e ) {
-		e.preventDefault();
-
-		const $link = $( this );
-		const postId = String( $link.data( 'post-id' ) || '' );
-		const $row = $link.closest( 'tr' );
-
-		// If already open for this row, close it.
-		const $existing = $row
-			.next( '.pwbulk-quick-view-row' )
-			.filter( function () {
-				return (
-					String( $( this ).attr( 'data-post-id' ) || '' ) === postId
-				);
 			} );
-		if ( $existing.length ) {
-			$existing.remove();
+			sel.setAttribute( 'name', 'term' );
+			form.append( hidden( 'taxonomy', sel.dataset.taxonomy || '' ) );
+		} else {
+			sel.removeAttribute( 'name' );
+		}
+	}
+
+	async function onPostTypeChange( sel ) {
+		const filters = sel.closest( '.pwbulk-filters' );
+		const form = sel.closest( 'form' );
+		if ( ! filters || ! form ) {
 			return;
 		}
 
-		const colCount = $row.find( 'td' ).length;
-		const $table = $row.closest( '.pwbulk-table' );
-		let activeFields = [];
+		const fd = new FormData( form );
+		const known = fd.getAll( 'known_fields[]' ).map( String );
+		const toggleForm = q( document, '.pwbulk-field-toggle__form' );
 
-		try {
-			activeFields = JSON.parse(
-				$table.attr( 'data-active-fields' ) || '[]'
+		if ( toggleForm ) {
+			const typeIn = q( toggleForm, 'input[name="pwbulk_type"]' );
+			if ( typeIn ) {
+				typeIn.value = sel.value;
+			}
+			qa( toggleForm, 'input[name="known_fields[]"]' ).forEach( ( n ) =>
+				n.remove()
 			);
-		} catch {
-			activeFields = [];
+			toggleForm.append(
+				...known.map( ( v ) => hidden( 'known_fields[]', v ) )
+			);
 		}
 
-		const showTitle = activeFields.indexOf( 'post_title' ) === -1;
+		filterAc?.abort();
+		const ctrl = new AbortController();
+		filterAc = ctrl;
+		filters.classList.add( 'pwbulk-filters--loading' );
 
-		// Insert placeholder row with safely escaped i18n text.
-		const $viewBody = $( '<div>', { class: 'pwbulk-quick-view' } ).append(
-			$( '<div>', { class: 'pwbulk-quick-view__loading' } ).text(
-				String( settings.i18n?.quickViewLoading || '' )
+		const params = new URLSearchParams( {
+			pwbulk_type: sel.value,
+			post_status: String( fd.get( 'post_status' ) || '' ),
+			pwbulk_lang: String( fd.get( 'pwbulk_lang' ) || '' ),
+		} );
+		fd.getAll( 'fields[]' ).forEach( ( f ) =>
+			params.append( 'fields[]', String( f ) )
+		);
+		known.forEach( ( f ) => params.append( 'known_fields[]', f ) );
+
+		try {
+			const data = await api( `filters?${ params }`, {
+				signal: ctrl.signal,
+			} );
+			if ( filterAc === ctrl && typeof data?.html === 'string' ) {
+				filters.innerHTML = data.html;
+				q( filters, '#pwbulk-post-type' )?.focus();
+			}
+		} catch {
+			// Existing controls remain usable on abort or failure.
+		} finally {
+			if ( filterAc === ctrl ) {
+				filterAc = null;
+				filters.classList.remove( 'pwbulk-filters--loading' );
+			}
+		}
+	}
+
+	function quickViewCloseBtn() {
+		const btn = el( 'button', 'pwbulk-quick-view__close', '\u00d7' );
+		btn.type = 'button';
+		btn.setAttribute( 'aria-label', String( i18n.quickViewClose || '' ) );
+		return btn;
+	}
+
+	async function toggleQuickView( link ) {
+		const row = link.closest( 'tr' );
+		if ( ! row ) {
+			return;
+		}
+		const postId = String( link.dataset.postId || '' );
+		const next = row.nextElementSibling;
+		if (
+			cls( next, 'pwbulk-quick-view-row' ) &&
+			next.dataset.postId === postId
+		) {
+			next.remove();
+			return;
+		}
+
+		const active = parseJson(
+			row.closest( '.pwbulk-table' )?.dataset.activeFields || '[]',
+			[]
+		);
+		const body = el(
+			'div',
+			'pwbulk-quick-view',
+			el(
+				'div',
+				'pwbulk-quick-view__loading',
+				String( i18n.quickViewLoading || '' )
 			)
 		);
-		const $viewRow = $( '<tr>', { class: 'pwbulk-quick-view-row' } )
-			.attr( 'data-post-id', postId )
-			.append(
-				$( '<td>' )
-					.attr( 'colspan', String( colCount ) )
-					.append( $viewBody )
+		const td = el( 'td', '', body );
+		td.colSpan = row.cells.length;
+		const viewRow = el( 'tr', 'pwbulk-quick-view-row', td );
+		viewRow.dataset.postId = postId;
+		row.after( viewRow );
+
+		try {
+			const data = await api(
+				`quick-view/${ encodeURIComponent( postId ) }`
 			);
-		$row.after( $viewRow );
-
-		// Fetch content.
-		$.ajax( {
-			url:
-				settings.restUrl + 'quick-view/' + encodeURIComponent( postId ),
-			method: 'GET',
-			headers: { 'X-WP-Nonce': settings.nonce },
-			success( data ) {
-				const $container = $viewRow
-					.find( '.pwbulk-quick-view' )
-					.empty();
-				$container.append( createQuickViewCloseButton() );
-
-				if ( showTitle && data && data.title ) {
-					$container.append(
-						$( '<p>', {
-							class: 'pwbulk-quick-view__title',
-						} ).append(
-							$( '<strong>' ).text( String( data.title ) )
-						)
-					);
-				}
-
-				$container.append(
-					$( '<div>', { class: 'pwbulk-quick-view__content' } ).html(
-						data && 'string' === typeof data.content
-							? data.content
-							: ''
+			const kids = [ quickViewCloseBtn() ];
+			if ( ! active.includes( 'post_title' ) && data?.title ) {
+				kids.push(
+					el(
+						'p',
+						'pwbulk-quick-view__title',
+						el( 'strong', '', String( data.title ) )
 					)
 				);
-			},
-			error() {
-				$viewRow
-					.find( '.pwbulk-quick-view' )
-					.empty()
-					.append(
-						createQuickViewCloseButton(),
-						$( '<p>', { class: 'pwbulk-quick-view__error' } ).text(
-							String( settings.i18n?.quickViewError || '' )
-						)
-					);
-			},
-		} );
-	} );
-
-	// Close Quick View panel.
-	$( document ).on( 'click', '.pwbulk-quick-view__close', function () {
-		$( this ).closest( '.pwbulk-quick-view-row' ).remove();
-	} );
-
-	// -----------------------------------------------
-	// Store Original Values on Page Load
-	// -----------------------------------------------
-
-	$( function () {
-		// Store original values for standard fields.
-		$( '.pwbulk-field' ).each( function () {
-			const $el = $( this );
-			let value = $el.val();
-
-			if ( 'checkbox' === $el.attr( 'type' ) ) {
-				value = $el.is( ':checked' ) ? '1' : '0';
 			}
+			const content = el( 'div', 'pwbulk-quick-view__content' );
+			content.innerHTML =
+				typeof data?.content === 'string' ? data.content : '';
+			body.replaceChildren( ...kids, content );
+		} catch {
+			body.replaceChildren(
+				quickViewCloseBtn(),
+				el(
+					'p',
+					'pwbulk-quick-view__error',
+					String( i18n.quickViewError || '' )
+				)
+			);
+		}
+	}
 
-			$el.data( 'pwbulk-original', value );
-		} );
+	// Delegated Events
 
-		// Store original checked term IDs for hierarchical taxonomy dropdowns.
-		$( '.pwbulk-taxonomy-dropdown' ).each( function () {
-			const $dropdown = $( this );
-			const termIds = [];
+	on(
+		'blur',
+		( e ) => {
+			if ( isBlurField( e.target ) ) {
+				saveField( e.target );
+			}
+		},
+		{ capture: true }
+	);
 
-			$dropdown.find( 'input:checked' ).each( function () {
-				termIds.push( parseInt( $( this ).val(), 10 ) );
-			} );
+	on( 'input', ( e ) => {
+		if ( isField( e.target ) ) {
+			onFieldInput( e.target );
+		}
+	} );
 
-			$dropdown.data( 'pwbulk-original', termIds );
-		} );
+	on( 'change', ( e ) => {
+		const t = e.target;
+		if ( ! t?.matches ) {
+			return;
+		}
+		if ( isField( t ) ) {
+			onFieldChange( t );
+		} else if (
+			t.matches( '.pwbulk-dropdown__item input[type="checkbox"]' )
+		) {
+			saveDropdown( t );
+		} else if ( cls( t, 'pwbulk-dropdown__operation' ) ) {
+			const dd = t.closest( '.pwbulk-dropdown' );
+			if ( dd ) {
+				resetMultiSelect( dd );
+			}
+		} else if ( cls( t, 'pwbulk-filters__taxonomy-select' ) ) {
+			onTaxFilter( t );
+		} else if ( t.id === 'pwbulk-post-type' ) {
+			onPostTypeChange( t );
+		}
+	} );
 
-		$( '.pwbulk-multi-select' ).each( function () {
-			const $dropdown = $( this );
-			const current = getMultiSelectCheckedValues( $dropdown );
+	on( 'keydown', ( e ) => {
+		if (
+			e.key === 'Enter' &&
+			cls( e.target, 'pwbulk-field--singleline' )
+		) {
+			e.preventDefault();
+			e.target.blur();
+		}
+	} );
 
-			$dropdown.data( 'pwbulk-current-values', current );
-			updateMultiSelectTrigger( $dropdown );
-			resetMultiSelectSelection( $dropdown );
-		} );
+	on( 'click', ( e ) => {
+		const link = e.target?.closest?.( '.pwbulk-quick-view-trigger' );
+		if ( link ) {
+			e.preventDefault();
+			toggleQuickView( link );
+			return;
+		}
+		e.target
+			?.closest?.( '.pwbulk-quick-view__close' )
+			?.closest( '.pwbulk-quick-view-row' )
+			?.remove();
+	} );
 
-		// Auto-resize all textareas to fit their initial content.
-		initAutoResize();
-		initCharacterRecommendations();
-
-		// Repositioned fixed dropdown panels stay flush until the container scrolls or viewport resizes.
-		$( '.pwbulk-table-wrap' ).on( 'scroll', function () {
-			if (
-				null !== openWrapScrollLeft &&
-				Math.abs( $( this ).scrollLeft() - openWrapScrollLeft ) <= 4
-			) {
+	on(
+		'toggle',
+		( e ) => {
+			const p = e.target;
+			if ( ! cls( p, 'pwbulk-dropdown__panel' ) ) {
 				return;
 			}
-			closeAllDropdowns();
-		} );
-		$( window ).on( 'resize.pwbulkDropdowns', function () {
-			closeAllDropdowns();
-		} );
+			if ( e.newState === 'open' ) {
+				const dd = p.closest( '.pwbulk-dropdown' );
+				if (
+					dd &&
+					dd.dataset.fieldType !== 'taxonomy' &&
+					! origVals.has( dd ) &&
+					ddOp( dd ) !== 'set'
+				) {
+					ddCurrent( dd );
+					resetMultiSelect( dd );
+				}
+				openPanel = p;
+				openScrollX =
+					p.closest( '.pwbulk-table-wrap' )?.scrollLeft ?? null;
+				positionPopover( p );
+			} else {
+				if ( openPanel === p ) {
+					openPanel = null;
+					openScrollX = null;
+				}
+				Object.assign( p.style, {
+					top: '',
+					bottom: '',
+					left: '',
+					minWidth: '',
+				} );
+			}
+		},
+		{ capture: true }
+	);
+
+	on(
+		'scroll',
+		( e ) => {
+			if (
+				openPanel &&
+				cls( e.target, 'pwbulk-table-wrap' ) &&
+				( openScrollX === null ||
+					Math.abs( e.target.scrollLeft - openScrollX ) > 4 )
+			) {
+				openPanel.hidePopover?.();
+			}
+		},
+		{ capture: true, passive: true }
+	);
+
+	window.addEventListener( 'resize', () => openPanel?.hidePopover?.(), {
+		signal,
 	} );
-} )( jQuery );
+
+	// Minimal jQuery compatibility bridge for external plugins (e.g. presswow-ai).
+	if ( typeof window.jQuery === 'function' ) {
+		window
+			.jQuery( document )
+			.off( '.pwbulkCompat' )
+			.on(
+				'change.pwbulkCompat blur.pwbulkCompat',
+				'.pwbulk-field',
+				function ( e ) {
+					if ( e.originalEvent ) {
+						return;
+					}
+					if ( e.type === 'change' ) {
+						onFieldChange( this );
+					} else if ( isBlurField( this ) ) {
+						saveField( this );
+					}
+				}
+			);
+	}
+
+	// Batched fallback auto-resize only for browsers lacking CSS `field-sizing: content`.
+	if ( needsJsResize ) {
+		const resizeAll = () => {
+			const areas = qa( document, 'textarea.pwbulk-field' );
+			areas.forEach( ( a ) => {
+				a.style.height = 'auto';
+			} );
+			const hs = areas.map( ( a ) => a.scrollHeight );
+			areas.forEach( ( a, i ) => {
+				a.style.height = hs[ i ] + 'px';
+			} );
+		};
+		if ( document.readyState === 'loading' ) {
+			on( 'DOMContentLoaded', resizeAll, { once: true } );
+		} else {
+			resizeAll();
+		}
+	}
+} )();

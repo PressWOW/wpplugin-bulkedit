@@ -1,44 +1,51 @@
 const { flushPromises, loadPluginScript } = require( './script-loader' );
 
-describe( 'bulk editor admin script', () => {
-	let $;
-	let ajaxRequests;
+describe( 'bulk editor vanilla admin script', () => {
+	let fetchCalls;
 
-	function installAjaxMock() {
-		ajaxRequests = [];
-		$.ajax = jest.fn( ( options ) => {
-			const request = {
-				abort: jest.fn(),
+	function installFetchMock() {
+		fetchCalls = [];
+		global.fetch = jest.fn( ( url, options = {} ) => {
+			let resolveResponse;
+			let rejectResponse;
+			const promise = new Promise( ( resolve, reject ) => {
+				resolveResponse = resolve;
+				rejectResponse = reject;
+			} );
+
+			const call = {
+				url,
 				options,
+				aborted: false,
+				resolve( data = {}, ok = true, status = ok ? 200 : 400 ) {
+					resolveResponse( {
+						ok,
+						status,
+						json: async () => data,
+					} );
+				},
 			};
 
-			ajaxRequests.push( request );
+			if ( options.signal ) {
+				options.signal.addEventListener( 'abort', () => {
+					call.aborted = true;
+					const err = new Error( 'Aborted' );
+					err.name = 'AbortError';
+					rejectResponse( err );
+				} );
+			}
 
-			return request;
+			fetchCalls.push( call );
+			return promise;
 		} );
-	}
-
-	function finishRequest( index = 0, response = {} ) {
-		const request = ajaxRequests[ index ];
-
-		request.options.success( response );
-		if ( request.options.complete ) {
-			request.options.complete();
-		}
-	}
-
-	function failRequest( index = 0 ) {
-		const request = ajaxRequests[ index ];
-
-		request.options.error( {}, 'error' );
-		if ( request.options.complete ) {
-			request.options.complete();
-		}
 	}
 
 	beforeEach( () => {
 		jest.useFakeTimers();
 		document.body.innerHTML = '';
+		delete window.jQuery;
+		delete global.jQuery;
+		delete global.$;
 		window.pwbulkSettings = {
 			restUrl: '/wp-json/pwbulk/v1/',
 			nonce: 'nonce-value',
@@ -48,544 +55,398 @@ describe( 'bulk editor admin script', () => {
 				quickViewClose: 'Close preview',
 			},
 		};
-
-		$ = require( 'jquery' );
-		global.jQuery = $;
-		global.$ = $;
-		installAjaxMock();
+		installFetchMock();
 	} );
 
 	afterEach( () => {
-		$( document ).off();
+		window.jQuery?.( document ).off( '.pwbulkCompat' );
+		window.__pwbulkController?.abort();
+		delete window.__pwbulkController;
 		jest.useRealTimers();
 		delete window.pwbulkSettings;
+		delete global.fetch;
+		delete window.jQuery;
 		delete global.jQuery;
 		delete global.$;
 		document.body.innerHTML = '';
 	} );
 
-	it( 'saves changed fields, aborts stale requests, and applies success feedback', () => {
+	it( 'saves changed fields via fetch without jQuery, handles errors with retry, and saves change-based controls', async () => {
 		document.body.innerHTML = `
-			<table>
-				<tr>
-					<td>
-						<input
-							type="text"
-							class="pwbulk-field"
-							data-post-id="12"
-							data-field-key="post_title"
-							data-field-type="post_field"
-							value="Before"
-						/>
-					</td>
-				</tr>
-			</table>
+			<table><tr>
+				<td><input type="text" class="pwbulk-field" data-post-id="12" data-field-key="post_title" data-field-type="post_field" value="Before" /></td>
+				<td><input type="checkbox" class="pwbulk-field" data-post-id="12" data-field-key="_featured" data-field-type="meta" value="1" /></td>
+				<td><select class="pwbulk-field" data-post-id="12" data-field-key="post_status" data-field-type="post_field"><option value="draft" selected>Draft</option><option value="publish">Pub</option></select></td>
+			</tr></table>
 		`;
 
 		loadPluginScript( 'assets/js/bulk-editor.js' );
 
-		const input = document.querySelector( '.pwbulk-field' );
+		const input = document.querySelector( 'input[type="text"]' );
 		const cell = input.closest( 'td' );
 
 		input.value = 'First change';
 		input.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
-
 		input.value = 'Second change';
 		input.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
 
-		expect( ajaxRequests ).toHaveLength( 2 );
-		expect( ajaxRequests[ 0 ].abort ).toHaveBeenCalled();
-		expect( ajaxRequests[ 1 ].options.url ).toBe(
-			'/wp-json/pwbulk/v1/update'
-		);
-		expect( ajaxRequests[ 1 ].options.headers[ 'X-WP-Nonce' ] ).toBe(
+		expect( fetchCalls ).toHaveLength( 2 );
+		expect( fetchCalls[ 0 ].aborted ).toBe( true );
+		expect( fetchCalls[ 1 ].url ).toBe( '/wp-json/pwbulk/v1/update' );
+		expect( fetchCalls[ 1 ].options.headers[ 'X-WP-Nonce' ] ).toBe(
 			'nonce-value'
 		);
-		expect( JSON.parse( ajaxRequests[ 1 ].options.data ) ).toEqual( {
+		expect( JSON.parse( fetchCalls[ 1 ].options.body ) ).toEqual( {
 			post_id: 12,
 			field_key: 'post_title',
 			field_type: 'post_field',
 			value: 'Second change',
 		} );
 
-		finishRequest( 1 );
+		// Failed save flashes error and keeps original value so re-blur retries.
+		fetchCalls[ 1 ].resolve( {}, false, 400 );
+		await flushPromises();
+		expect( cell.classList.contains( 'pwbulk-field--error' ) ).toBe( true );
+		jest.advanceTimersByTime( 3000 );
+		expect( cell.classList.contains( 'pwbulk-field--error' ) ).toBe(
+			false
+		);
 
-		expect( $( input ).data( 'pwbulk-original' ) ).toBe( 'Second change' );
+		input.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
+		expect( fetchCalls ).toHaveLength( 3 );
+		fetchCalls[ 2 ].resolve( { success: true } );
+		await flushPromises();
 		expect( cell.classList.contains( 'pwbulk-field--success' ) ).toBe(
 			true
 		);
-
 		jest.advanceTimersByTime( 1500 );
-
 		expect( cell.classList.contains( 'pwbulk-field--success' ) ).toBe(
 			false
 		);
+
+		// Unchanged blur after success does not re-send.
+		input.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
+		expect( fetchCalls ).toHaveLength( 3 );
+
+		// Change-based controls (checkbox & select) save immediately on change.
+		const checkbox = document.querySelector( 'input[type="checkbox"]' );
+		checkbox.checked = true;
+		checkbox.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( JSON.parse( fetchCalls[ 3 ].options.body ) ).toMatchObject( {
+			field_key: '_featured',
+			value: '1',
+		} );
+
+		const select = document.querySelector( 'select.pwbulk-field' );
+		select.value = 'publish';
+		select.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( JSON.parse( fetchCalls[ 4 ].options.body ) ).toMatchObject( {
+			field_key: 'post_status',
+			value: 'publish',
+		} );
 	} );
 
-	it( 'normalizes single-line textareas and updates character recommendations before saving', () => {
+	it( 'normalizes single-line textareas, deduplicates tags blur, and updates character recommendations', async () => {
 		document.body.innerHTML = `
-			<table>
-				<tr>
-					<td>
-						<textarea
-							class="pwbulk-field pwbulk-field--singleline"
-							data-post-id="15"
-							data-field-key="post_excerpt"
-							data-field-type="post_field"
-							data-character-recommendations='{"buckets":{"yellow":[{"operator":"between","min":1,"max":11}],"green":[{"operator":"between","min":12,"max":20}]}}'
-						>Before</textarea>
-						<div class="pwbulk-field__extras">
-							<span class="pwbulk-character-recommendation">
-								<span class="pwbulk-character-recommendation__current">6</span>/20
-							</span>
-						</div>
-					</td>
-				</tr>
-			</table>
+			<table><tr>
+				<td>
+					<textarea
+						class="pwbulk-field pwbulk-field--singleline"
+						data-post-id="15"
+						data-field-key="post_excerpt"
+						data-field-type="post_field"
+						data-character-recommendations='{"yellow":[[1,11]],"green":[[12,20]]}'
+					>Before</textarea>
+					<div class="pwbulk-field__extras">
+						<span class="pwbulk-character-recommendation">
+							<span class="pwbulk-character-recommendation__current">6</span>/20
+						</span>
+					</div>
+				</td>
+				<td>
+					<textarea
+						class="pwbulk-field pwbulk-field--singleline pwbulk-field--tags"
+						data-post-id="15"
+						data-field-key="post_tag"
+						data-field-type="taxonomy"
+					>alpha</textarea>
+				</td>
+			</tr></table>
 		`;
 
 		loadPluginScript( 'assets/js/bulk-editor.js' );
 
-		const textarea = document.querySelector( 'textarea' );
+		const excerpt = document.querySelector(
+			'[data-field-key="post_excerpt"]'
+		);
 		const counter = document.querySelector(
 			'.pwbulk-character-recommendation'
 		);
+		excerpt.value = 'Good\n  short\r\n title';
+		excerpt.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
 
-		textarea.value = 'Good\n  short\r\n title';
-		textarea.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
-
-		expect( textarea.value ).toBe( 'Good short title' );
+		expect( excerpt.value ).toBe( 'Good short title' );
 		expect( counter.textContent ).toContain( '16' );
 		expect(
 			counter.classList.contains(
 				'pwbulk-character-recommendation--green'
 			)
 		).toBe( true );
-		expect( JSON.parse( ajaxRequests[ 0 ].options.data ) ).toMatchObject( {
+		expect( JSON.parse( fetchCalls[ 0 ].options.body ) ).toMatchObject( {
 			post_id: 15,
 			field_key: 'post_excerpt',
 			value: 'Good short title',
 		} );
+
+		const tags = document.querySelector( '.pwbulk-field--tags' );
+		tags.value = 'alpha,\n  beta';
+		tags.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
+
+		expect( fetchCalls ).toHaveLength( 2 );
+		expect( tags.value ).toBe( 'alpha, beta' );
+		expect( JSON.parse( fetchCalls[ 1 ].options.body ) ).toMatchObject( {
+			post_id: 15,
+			field_key: 'post_tag',
+			field_type: 'taxonomy',
+			value: 'alpha, beta',
+		} );
 	} );
 
-	it( 'updates taxonomy labels and sends selected term ids', () => {
+	it( 'handles unified popover taxonomy and multi-select dropdowns with positioning and add/remove ops', async () => {
 		document.body.innerHTML = `
-			<table>
-				<tr>
+			<div class="pwbulk-table-wrap">
+				<table><tr>
 					<td>
-						<div class="pwbulk-taxonomy-dropdown" data-post-id="21" data-field-key="category">
-							<button type="button" class="pwbulk-taxonomy-dropdown__trigger">
-								<span class="pwbulk-taxonomy-dropdown__label">News</span>
+						<div class="pwbulk-dropdown" data-post-id="21" data-field-key="category" data-field-type="taxonomy" data-empty-label="—">
+							<button type="button" class="pwbulk-dropdown__trigger" popovertarget="pop-cat">
+								<span class="pwbulk-dropdown__label">News</span>
 							</button>
-							<div class="pwbulk-taxonomy-dropdown__panel">
-								<label class="pwbulk-taxonomy-dropdown__item"><input type="checkbox" value="3" checked /> News</label>
-								<label class="pwbulk-taxonomy-dropdown__item"><input type="checkbox" value="7" /> Updates</label>
+							<div id="pop-cat" class="pwbulk-dropdown__panel" popover="auto">
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="3" checked /> News</label>
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="7" /> Updates</label>
 							</div>
 						</div>
 					</td>
-				</tr>
-			</table>
+					<td>
+						<div class="pwbulk-dropdown" data-post-id="33" data-field-key="_channels" data-field-type="meta" data-empty-label="None">
+							<button type="button" class="pwbulk-dropdown__trigger" popovertarget="pop-ch">
+								<span class="pwbulk-dropdown__label">Newsletter</span>
+							</button>
+							<div id="pop-ch" class="pwbulk-dropdown__panel" popover="auto">
+								<select class="pwbulk-dropdown__operation">
+									<option value="set">Set</option>
+									<option value="add">Add</option>
+									<option value="remove">Remove</option>
+								</select>
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="newsletter" checked /> Newsletter</label>
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="social" /> Social</label>
+							</div>
+						</div>
+					</td>
+				</tr></table>
+			</div>
 		`;
 
 		loadPluginScript( 'assets/js/bulk-editor.js' );
 
-		const secondTerm = document.querySelectorAll(
-			'.pwbulk-taxonomy-dropdown__item input'
-		)[ 1 ];
-		secondTerm.checked = true;
-		secondTerm.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		// Popover toggle positions and clears inline coords cleanly.
+		const catTrigger = document.querySelector(
+			'[popovertarget="pop-cat"]'
+		);
+		const catPanel = document.getElementById( 'pop-cat' );
+		catTrigger.getBoundingClientRect = () => ( {
+			left: 40,
+			top: 100,
+			bottom: 130,
+			width: 180,
+			height: 30,
+		} );
+		const openEvt = new Event( 'toggle' );
+		Object.defineProperty( openEvt, 'newState', { value: 'open' } );
+		catPanel.dispatchEvent( openEvt );
+		expect( catPanel.style.top ).not.toBe( '' );
+		expect( catPanel.style.minWidth ).not.toBe( '' );
 
+		const closeEvt = new Event( 'toggle' );
+		Object.defineProperty( closeEvt, 'newState', { value: 'closed' } );
+		catPanel.dispatchEvent( closeEvt );
+		expect( catPanel.style.top ).toBe( '' );
+		expect( catPanel.style.minWidth ).toBe( '' );
+
+		// Hierarchical taxonomy update.
+		const updatesBox = catPanel.querySelector( 'input[value="7"]' );
+		updatesBox.checked = true;
+		updatesBox.dispatchEvent( new Event( 'change', { bubbles: true } ) );
 		expect(
-			document.querySelector( '.pwbulk-taxonomy-dropdown__label' )
-				.textContent
+			catTrigger.querySelector( '.pwbulk-dropdown__label' ).textContent
 		).toBe( 'News, Updates' );
-		expect( JSON.parse( ajaxRequests[ 0 ].options.data ) ).toEqual( {
+		expect( JSON.parse( fetchCalls[ 0 ].options.body ) ).toEqual( {
 			post_id: 21,
 			field_key: 'category',
 			field_type: 'taxonomy',
 			value: [ 3, 7 ],
 		} );
-
-		finishRequest( 0 );
-
-		expect(
-			$( document.querySelector( '.pwbulk-taxonomy-dropdown' ) ).data(
-				'pwbulk-original'
-			)
-		).toEqual( [ 3, 7 ] );
-	} );
-
-	it( 'applies multi-select add and remove operations to current state', async () => {
-		document.body.innerHTML = `
-			<table>
-				<tr>
-					<td>
-						<div class="pwbulk-multi-select" data-post-id="33" data-field-key="_channels" data-empty-label="None">
-							<button type="button" class="pwbulk-multi-select__trigger" title="">
-								<span class="pwbulk-multi-select__label"></span>
-							</button>
-							<div class="pwbulk-multi-select__panel">
-								<select class="pwbulk-multi-select__operation">
-									<option value="set">Set</option>
-									<option value="add">Add</option>
-									<option value="remove">Remove</option>
-								</select>
-								<label class="pwbulk-multi-select__item"><input type="checkbox" value="newsletter" checked /> Newsletter</label>
-								<label class="pwbulk-multi-select__item"><input type="checkbox" value="social" /> Social</label>
-							</div>
-						</div>
-					</td>
-				</tr>
-			</table>
-		`;
-
-		loadPluginScript( 'assets/js/bulk-editor.js' );
+		fetchCalls[ 0 ].resolve( { success: true } );
 		await flushPromises();
 
-		const dropdown = document.querySelector( '.pwbulk-multi-select' );
-		const operation = document.querySelector(
-			'.pwbulk-multi-select__operation'
+		// Multi-select add & remove operations.
+		const chPanel = document.getElementById( 'pop-ch' );
+		const opSelect = chPanel.querySelector( '.pwbulk-dropdown__operation' );
+		const [ newsletterBox, socialBox ] = chPanel.querySelectorAll(
+			'input[type="checkbox"]'
 		);
-		const inputs = document.querySelectorAll(
-			'.pwbulk-multi-select__item input'
-		);
 
-		$( dropdown ).data( 'pwbulk-current-values', [ 'newsletter' ] );
+		opSelect.value = 'add';
+		opSelect.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( newsletterBox.disabled ).toBe( true );
+		expect( socialBox.disabled ).toBe( false );
 
-		operation.value = 'add';
-		operation.dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		expect( inputs[ 0 ].disabled ).toBe( true );
-		expect( inputs[ 0 ].checked ).toBe( false );
-
-		inputs[ 1 ].checked = true;
-		inputs[ 1 ].dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		expect( JSON.parse( ajaxRequests[ 0 ].options.data ) ).toEqual( {
+		socialBox.checked = true;
+		socialBox.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( JSON.parse( fetchCalls[ 1 ].options.body ) ).toEqual( {
 			post_id: 33,
 			field_key: '_channels',
 			field_type: 'meta',
 			value: [ 'social' ],
 			operation: 'add',
 		} );
+		fetchCalls[ 1 ].resolve( { success: true } );
+		await flushPromises();
 
-		finishRequest( 0 );
-
-		expect( $( dropdown ).data( 'pwbulk-current-values' ) ).toEqual( [
-			'newsletter',
-			'social',
-		] );
-		expect(
-			document.querySelector( '.pwbulk-multi-select__label' ).textContent
-		).toBe( 'Newsletter, Social' );
-
-		operation.value = 'remove';
-		operation.dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		expect( inputs[ 0 ].disabled ).toBe( false );
-		expect( inputs[ 1 ].disabled ).toBe( false );
-	} );
-
-	it( 'enhances taxonomy filter selects without leaving stale hidden fields', () => {
-		document.body.innerHTML = `
-			<form>
-				<select class="pwbulk-filters__taxonomy-select" data-taxonomy="category">
-					<option value="">All categories</option>
-					<option value="news">News</option>
-				</select>
-				<select class="pwbulk-filters__taxonomy-select" data-taxonomy="post_tag" name="term">
-					<option value="">All tags</option>
-					<option value="featured">Featured</option>
-				</select>
-				<input type="hidden" name="taxonomy" value="post_tag" />
-				<input type="hidden" name="term" value="featured" />
-			</form>
-		`;
-
-		loadPluginScript( 'assets/js/bulk-editor.js' );
-
-		const selects = document.querySelectorAll(
-			'.pwbulk-filters__taxonomy-select'
-		);
-		selects[ 0 ].value = 'news';
-		selects[ 0 ].dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		expect( selects[ 0 ].getAttribute( 'name' ) ).toBe( 'term' );
-		expect( selects[ 1 ].getAttribute( 'name' ) ).toBeNull();
-		expect( selects[ 1 ].value ).toBe( '' );
-		expect( document.querySelector( 'input[name="taxonomy"]' ).value ).toBe(
-			'category'
-		);
-		expect(
-			document.querySelectorAll( 'input[name="term"]' )
-		).toHaveLength( 0 );
-	} );
-
-	it( 'renders quick view success and error states from REST responses', () => {
-		document.body.innerHTML = `
-			<table class="pwbulk-table" data-active-fields='["post_excerpt"]'>
-				<tr data-post-id="44">
-					<td>44</td>
-					<td><a href="#" class="pwbulk-quick-view-trigger" data-post-id="44">Quick View</a></td>
-				</tr>
-			</table>
-		`;
-
-		loadPluginScript( 'assets/js/bulk-editor.js' );
-
-		document
-			.querySelector( '.pwbulk-quick-view-trigger' )
-			.dispatchEvent(
-				new window.MouseEvent( 'click', { bubbles: true } )
-			);
-
-		expect(
-			document.querySelector( '.pwbulk-quick-view__loading' ).textContent
-		).toBe( 'Loading...' );
-		expect( ajaxRequests[ 0 ].options.url ).toBe(
-			'/wp-json/pwbulk/v1/quick-view/44'
-		);
-
-		finishRequest( 0, {
-			title: '<Unsafe Title>',
-			content: '<strong>Safe heading</strong><br>Body',
-		} );
-
-		expect(
-			document.querySelector( '.pwbulk-quick-view__title' ).innerHTML
-		).toContain( '&lt;Unsafe Title&gt;' );
-		expect(
-			document.querySelector( '.pwbulk-quick-view__content' ).innerHTML
-		).toBe( '<strong>Safe heading</strong><br>Body' );
-
-		document.querySelector( '.pwbulk-quick-view__close' ).click();
-		expect( document.querySelector( '.pwbulk-quick-view-row' ) ).toBeNull();
-
-		document
-			.querySelector( '.pwbulk-quick-view-trigger' )
-			.dispatchEvent(
-				new window.MouseEvent( 'click', { bubbles: true } )
-			);
-		failRequest( 1 );
-
-		expect(
-			document.querySelector( '.pwbulk-quick-view__error' ).textContent
-		).toBe( 'Could not load preview.' );
-	} );
-
-	it( 'refreshes only the filter row when the post type changes, carrying universal filters', () => {
-		document.body.innerHTML = `
-			<div class="pwbulk-filters">
-				<form class="pwbulk-filters__form">
-					<select name="pwbulk_type" id="pwbulk-post-type">
-						<option value="post">Posts</option>
-						<option value="page" selected>Pages</option>
-					</select>
-					<select name="post_status"><option value="draft" selected>Draft</option></select>
-					<select name="pwbulk_lang"><option value="de" selected>Deutsch</option></select>
-				</form>
-			</div>
-			<div class="pwbulk-field-toggle">
-				<form class="pwbulk-field-toggle__form">
-					<input type="hidden" name="pwbulk_type" value="post" />
-				</form>
-			</div>
-			<table class="pwbulk-table"><tr data-post-id="7"><td>7</td></tr></table>
-		`;
-
-		loadPluginScript( 'assets/js/bulk-editor.js' );
-
-		const select = document.querySelector( '#pwbulk-post-type' );
-		select.dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		// Requests the new type and carries status + language; the column
-		// selection is empty here because the filter form has no hidden inputs.
-		expect( ajaxRequests[ 0 ].options.url ).toBe(
-			'/wp-json/pwbulk/v1/filters'
-		);
-		expect( ajaxRequests[ 0 ].options.data ).toEqual( {
-			pwbulk_type: 'page',
-			post_status: 'draft',
-			pwbulk_lang: 'de',
-			fields: [],
-			known_fields: [],
-		} );
-
-		// The field-toggle form's post type is kept in sync immediately.
 		expect(
 			document.querySelector(
-				'.pwbulk-field-toggle__form input[name="pwbulk_type"]'
-			).value
-		).toBe( 'page' );
+				'[popovertarget="pop-ch"] .pwbulk-dropdown__label'
+			).textContent
+		).toBe( 'Newsletter, Social' );
 
-		// Loading state is applied while the request is in flight.
-		expect(
-			document
-				.querySelector( '.pwbulk-filters' )
-				.classList.contains( 'pwbulk-filters--loading' )
-		).toBe( true );
+		opSelect.value = 'remove';
+		opSelect.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( newsletterBox.disabled ).toBe( false );
+		expect( socialBox.disabled ).toBe( false );
 
-		finishRequest( 0, {
-			html: '<form class="pwbulk-filters__form"><span class="swapped"></span></form>',
+		newsletterBox.checked = true;
+		newsletterBox.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( JSON.parse( fetchCalls[ 2 ].options.body ) ).toEqual( {
+			post_id: 33,
+			field_key: '_channels',
+			field_type: 'meta',
+			value: [ 'newsletter' ],
+			operation: 'remove',
 		} );
+		fetchCalls[ 2 ].resolve( { success: true } );
+		await flushPromises();
 
-		// Only the filter row is swapped; the results table is untouched.
 		expect(
-			document.querySelector( '.pwbulk-filters .swapped' )
-		).not.toBeNull();
-		expect(
-			document
-				.querySelector( '.pwbulk-filters' )
-				.classList.contains( 'pwbulk-filters--loading' )
-		).toBe( false );
-		expect(
-			document.querySelector( '.pwbulk-table tr[data-post-id="7"]' )
-		).not.toBeNull();
+			document.querySelector(
+				'[popovertarget="pop-ch"] .pwbulk-dropdown__label'
+			).textContent
+		).toBe( 'Social' );
 	} );
 
-	it( 'carries the current column selection when the post type changes', () => {
+	it( 'initializes non-set multi-select operations on first popover open and honors data-operation without a select', async () => {
 		document.body.innerHTML = `
-			<div class="pwbulk-filters">
-				<form class="pwbulk-filters__form">
-					<input type="hidden" name="fields[]" value="post_title" />
-					<input type="hidden" name="fields[]" value="post_status" />
-					<input type="hidden" name="known_fields[]" value="post_title" />
-					<input type="hidden" name="known_fields[]" value="post_excerpt" />
-					<input type="hidden" name="known_fields[]" value="post_status" />
-					<select name="pwbulk_type" id="pwbulk-post-type">
-						<option value="post" selected>Posts</option>
-						<option value="page">Pages</option>
-					</select>
-					<select name="post_status"></select>
-					<select name="pwbulk_lang"></select>
-				</form>
-			</div>
-		`;
-
-		loadPluginScript( 'assets/js/bulk-editor.js' );
-
-		const select = document.querySelector( '#pwbulk-post-type' );
-		select.value = 'page';
-		select.dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		expect( ajaxRequests[ 0 ].options.data ).toEqual( {
-			pwbulk_type: 'page',
-			post_status: '',
-			pwbulk_lang: '',
-			fields: [ 'post_title', 'post_status' ],
-			known_fields: [ 'post_title', 'post_excerpt', 'post_status' ],
-		} );
-	} );
-
-	it( 'syncs aria-expanded on field-toggle headers and dropdown triggers', () => {
-		document.body.innerHTML = `
-			<div class="pwbulk-field-toggle pwbulk-field-toggle--open">
-				<button type="button" class="pwbulk-field-toggle__header" aria-expanded="true">
-					Field Selection
-				</button>
-			</div>
 			<div class="pwbulk-table-wrap">
-				<table class="pwbulk-table">
-					<tr>
-						<td>
-							<div class="pwbulk-taxonomy-dropdown" data-post-id="1" data-field-key="category">
-								<button type="button" class="pwbulk-taxonomy-dropdown__trigger" aria-expanded="false">Cat</button>
-								<div class="pwbulk-taxonomy-dropdown__panel"></div>
+				<table><tr>
+					<td>
+						<div class="pwbulk-dropdown" data-post-id="34" data-field-key="_channels_ar" data-field-type="meta" data-empty-label="None" data-operation="add">
+							<button type="button" class="pwbulk-dropdown__trigger" popovertarget="pop-ar">
+								<span class="pwbulk-dropdown__label">Newsletter</span>
+							</button>
+							<div id="pop-ar" class="pwbulk-dropdown__panel" popover="auto">
+								<select class="pwbulk-dropdown__operation">
+									<option value="add" selected>Add</option>
+									<option value="remove">Remove</option>
+								</select>
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="newsletter" checked /> Newsletter</label>
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="social" /> Social</label>
 							</div>
-						</td>
-						<td>
-							<div class="pwbulk-multi-select" data-post-id="1" data-field-key="_channels" data-empty-label="None">
-								<button type="button" class="pwbulk-multi-select__trigger" aria-expanded="false">None</button>
-								<div class="pwbulk-multi-select__panel"></div>
+						</div>
+					</td>
+					<td>
+						<div class="pwbulk-dropdown" data-post-id="35" data-field-key="_channels_add_only" data-field-type="meta" data-empty-label="None" data-operation="add">
+							<button type="button" class="pwbulk-dropdown__trigger" popovertarget="pop-add-only">
+								<span class="pwbulk-dropdown__label">Newsletter</span>
+							</button>
+							<div id="pop-add-only" class="pwbulk-dropdown__panel" popover="auto">
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="newsletter" checked /> Newsletter</label>
+								<label class="pwbulk-dropdown__item"><input type="checkbox" value="social" /> Social</label>
 							</div>
-						</td>
-					</tr>
-				</table>
+						</div>
+					</td>
+				</tr></table>
 			</div>
 		`;
 
 		loadPluginScript( 'assets/js/bulk-editor.js' );
 
-		const toggleHeader = document.querySelector(
-			'.pwbulk-field-toggle__header'
+		const openPopover = ( panel ) => {
+			const evt = new Event( 'toggle' );
+			Object.defineProperty( evt, 'newState', { value: 'open' } );
+			panel.dispatchEvent( evt );
+		};
+
+		// operations: ['add', 'remove'] — first popover open unchecks & disables already-assigned values.
+		const arPanel = document.getElementById( 'pop-ar' );
+		const [ arNewsletter, arSocial ] = arPanel.querySelectorAll(
+			'input[type="checkbox"]'
 		);
-		const catTrigger = document.querySelector(
-			'.pwbulk-taxonomy-dropdown__trigger'
+		openPopover( arPanel );
+		expect( arNewsletter.checked ).toBe( false );
+		expect( arNewsletter.disabled ).toBe( true );
+		expect( arSocial.checked ).toBe( false );
+		expect( arSocial.disabled ).toBe( false );
+
+		arSocial.checked = true;
+		arSocial.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( JSON.parse( fetchCalls[ 0 ].options.body ) ).toEqual( {
+			post_id: 34,
+			field_key: '_channels_ar',
+			field_type: 'meta',
+			value: [ 'social' ],
+			operation: 'add',
+		} );
+		fetchCalls[ 0 ].resolve( { success: true } );
+		await flushPromises();
+		expect(
+			document.querySelector(
+				'[popovertarget="pop-ar"] .pwbulk-dropdown__label'
+			).textContent
+		).toBe( 'Newsletter, Social' );
+		expect( arSocial.checked ).toBe( false );
+		expect( arSocial.disabled ).toBe( true );
+
+		// Single-op operations: ['add'] — data-operation="add" without <select>.
+		const addOnlyPanel = document.getElementById( 'pop-add-only' );
+		const [ onlyNewsletter, onlySocial ] = addOnlyPanel.querySelectorAll(
+			'input[type="checkbox"]'
 		);
-		const multiTrigger = document.querySelector(
-			'.pwbulk-multi-select__trigger'
-		);
+		openPopover( addOnlyPanel );
+		expect( onlyNewsletter.checked ).toBe( false );
+		expect( onlyNewsletter.disabled ).toBe( true );
+		expect( onlySocial.checked ).toBe( false );
+		expect( onlySocial.disabled ).toBe( false );
 
-		toggleHeader.click();
-		expect( toggleHeader.getAttribute( 'aria-expanded' ) ).toBe( 'false' );
-		toggleHeader.click();
-		expect( toggleHeader.getAttribute( 'aria-expanded' ) ).toBe( 'true' );
-
-		catTrigger.click();
-		expect( catTrigger.getAttribute( 'aria-expanded' ) ).toBe( 'true' );
-
-		multiTrigger.click();
-		expect( catTrigger.getAttribute( 'aria-expanded' ) ).toBe( 'false' );
-		expect( multiTrigger.getAttribute( 'aria-expanded' ) ).toBe( 'true' );
-
-		document.body.click();
-		expect( multiTrigger.getAttribute( 'aria-expanded' ) ).toBe( 'false' );
+		onlySocial.checked = true;
+		onlySocial.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( JSON.parse( fetchCalls[ 1 ].options.body ) ).toEqual( {
+			post_id: 35,
+			field_key: '_channels_add_only',
+			field_type: 'meta',
+			value: [ 'social' ],
+			operation: 'add',
+		} );
+		fetchCalls[ 1 ].resolve( { success: true } );
+		await flushPromises();
+		expect(
+			document.querySelector(
+				'[popovertarget="pop-add-only"] .pwbulk-dropdown__label'
+			).textContent
+		).toBe( 'Newsletter, Social' );
+		expect( onlySocial.checked ).toBe( false );
+		expect( onlySocial.disabled ).toBe( true );
 	} );
 
-	it( 'fires only one save request on blur for .pwbulk-field--tags and .pwbulk-field--singleline', () => {
-		document.body.innerHTML = `
-			<table>
-				<tr>
-					<td>
-						<textarea
-							class="pwbulk-field pwbulk-field--singleline pwbulk-field--tags"
-							data-post-id="55"
-							data-field-key="post_tag"
-							data-field-type="taxonomy"
-						>alpha</textarea>
-					</td>
-					<td>
-						<textarea
-							class="pwbulk-field pwbulk-field--singleline"
-							data-post-id="55"
-							data-field-key="post_title"
-							data-field-type="post_field"
-						>Before</textarea>
-					</td>
-				</tr>
-			</table>
-		`;
-
-		loadPluginScript( 'assets/js/bulk-editor.js' );
-
-		const tagsField = document.querySelector( '.pwbulk-field--tags' );
-		tagsField.value = 'alpha,\n  beta';
-		tagsField.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
-
-		expect( ajaxRequests ).toHaveLength( 1 );
-		expect( tagsField.value ).toBe( 'alpha, beta' );
-		expect( JSON.parse( ajaxRequests[ 0 ].options.data ) ).toMatchObject( {
-			post_id: 55,
-			field_key: 'post_tag',
-			value: 'alpha, beta',
-		} );
-
-		const titleField = document.querySelector(
-			'.pwbulk-field[data-field-key="post_title"]'
-		);
-		titleField.value = 'After\n  line';
-		titleField.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
-
-		expect( ajaxRequests ).toHaveLength( 2 );
-		expect( titleField.value ).toBe( 'After line' );
-		expect( JSON.parse( ajaxRequests[ 1 ].options.data ) ).toMatchObject( {
-			post_id: 55,
-			field_key: 'post_title',
-			value: 'After line',
-		} );
-	} );
-
-	it( 'aborts stale filter requests on rapid post-type switches and syncs known_fields[]', () => {
+	it( 'enhances taxonomy filter selects and refreshes filters on post-type switch while aborting stale requests', async () => {
 		document.body.innerHTML = `
 			<div class="pwbulk-filters">
 				<form class="pwbulk-filters__form">
@@ -597,53 +458,87 @@ describe( 'bulk editor admin script', () => {
 						<option value="page">Pages</option>
 						<option value="attachment">Media</option>
 					</select>
-					<select name="post_status"></select>
-					<select name="pwbulk_lang"></select>
+					<select name="post_status"><option value="draft" selected>Draft</option></select>
+					<select name="pwbulk_lang"><option value="de" selected>Deutsch</option></select>
+					<select class="pwbulk-filters__taxonomy-select" data-taxonomy="category">
+						<option value="">All</option>
+						<option value="news">News</option>
+					</select>
+					<select class="pwbulk-filters__taxonomy-select" data-taxonomy="post_tag" name="term">
+						<option value="">All</option>
+						<option value="featured" selected>Featured</option>
+					</select>
+					<input type="hidden" name="taxonomy" value="post_tag" />
+					<input type="hidden" name="term" value="featured" />
 				</form>
 			</div>
-			<div class="pwbulk-field-toggle">
+			<details class="pwbulk-field-toggle" open>
+				<summary class="pwbulk-field-toggle__header">Field Selection</summary>
 				<form class="pwbulk-field-toggle__form">
 					<input type="hidden" name="pwbulk_type" value="post" />
 				</form>
-			</div>
+			</details>
+			<table class="pwbulk-table"><tr data-post-id="7"><td>7</td></tr></table>
 		`;
 
 		loadPluginScript( 'assets/js/bulk-editor.js' );
 
-		const select = document.querySelector( '#pwbulk-post-type' );
+		// Taxonomy select cleanup.
+		const [ catSelect, tagSelect ] = document.querySelectorAll(
+			'.pwbulk-filters__taxonomy-select'
+		);
+		catSelect.value = 'news';
+		catSelect.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( catSelect.getAttribute( 'name' ) ).toBe( 'term' );
+		expect( tagSelect.getAttribute( 'name' ) ).toBeNull();
+		expect( document.querySelector( 'input[name="taxonomy"]' ).value ).toBe(
+			'category'
+		);
+		expect(
+			document.querySelectorAll( 'input[name="term"]' )
+		).toHaveLength( 0 );
 
-		select.value = 'page';
-		select.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		// Rapid post-type switches abort stale request and sync known_fields[].
+		const typeSelect = document.querySelector( '#pwbulk-post-type' );
+		typeSelect.value = 'page';
+		typeSelect.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		typeSelect.value = 'attachment';
+		typeSelect.dispatchEvent( new Event( 'change', { bubbles: true } ) );
 
-		select.value = 'attachment';
-		select.dispatchEvent( new Event( 'change', { bubbles: true } ) );
-
-		expect( ajaxRequests ).toHaveLength( 2 );
-		expect( ajaxRequests[ 0 ].abort ).toHaveBeenCalledTimes( 1 );
-
-		const syncedKnown = Array.from(
-			document.querySelectorAll(
-				'.pwbulk-field-toggle__form input[name="known_fields[]"]'
-			)
-		).map( ( input ) => input.value );
-		expect( syncedKnown ).toEqual( [ 'post_title', 'post_excerpt' ] );
-
-		// Stale response and completion must not swap HTML or clear loading state.
-		finishRequest( 0, {
-			html: '<form class="pwbulk-filters__form"><span class="stale"></span></form>',
-		} );
-
-		expect( document.querySelector( '.pwbulk-filters .stale' ) ).toBeNull();
+		expect( fetchCalls ).toHaveLength( 2 );
+		expect( fetchCalls[ 0 ].aborted ).toBe( true );
+		expect( fetchCalls[ 1 ].url ).toContain(
+			'/wp-json/pwbulk/v1/filters?'
+		);
+		expect( fetchCalls[ 1 ].url ).toContain( 'pwbulk_type=attachment' );
+		expect( fetchCalls[ 1 ].url ).toContain( 'post_status=draft' );
+		expect( fetchCalls[ 1 ].url ).toContain( 'pwbulk_lang=de' );
+		expect( fetchCalls[ 1 ].url ).toContain( 'fields%5B%5D=post_title' );
+		expect( fetchCalls[ 1 ].url ).toContain(
+			'known_fields%5B%5D=post_excerpt'
+		);
+		expect(
+			document.querySelector(
+				'.pwbulk-field-toggle__form input[name="pwbulk_type"]'
+			).value
+		).toBe( 'attachment' );
+		expect(
+			Array.from(
+				document.querySelectorAll(
+					'.pwbulk-field-toggle__form input[name="known_fields[]"]'
+				)
+			).map( ( n ) => n.value )
+		).toEqual( [ 'post_title', 'post_excerpt' ] );
 		expect(
 			document
 				.querySelector( '.pwbulk-filters' )
 				.classList.contains( 'pwbulk-filters--loading' )
 		).toBe( true );
 
-		// Latest response swaps HTML and clears loading state.
-		finishRequest( 1, {
+		fetchCalls[ 1 ].resolve( {
 			html: '<form class="pwbulk-filters__form"><span class="latest"></span></form>',
 		} );
+		await flushPromises();
 
 		expect(
 			document.querySelector( '.pwbulk-filters .latest' )
@@ -653,9 +548,12 @@ describe( 'bulk editor admin script', () => {
 				.querySelector( '.pwbulk-filters' )
 				.classList.contains( 'pwbulk-filters--loading' )
 		).toBe( false );
+		expect(
+			document.querySelector( '.pwbulk-table tr[data-post-id="7"]' )
+		).not.toBeNull();
 	} );
 
-	it( 'escapes Quick View i18n strings instead of interpolating HTML', () => {
+	it( 'renders quick view with XSS-safe i18n strings, hidden-title support, and error fallback', async () => {
 		window.pwbulkSettings.i18n = {
 			quickViewLoading: '<img src=x onerror=alert(1)> Loading',
 			quickViewError: '<script>alert(2)</script> Error',
@@ -664,20 +562,19 @@ describe( 'bulk editor admin script', () => {
 
 		document.body.innerHTML = `
 			<table class="pwbulk-table" data-active-fields='["post_excerpt"]'>
-				<tr data-post-id="88">
-					<td>88</td>
-					<td><a href="#" class="pwbulk-quick-view-trigger" data-post-id="88">Quick View</a></td>
+				<tr data-post-id="44">
+					<td>44</td>
+					<td><a href="#" class="pwbulk-quick-view-trigger" data-post-id="44">Quick View</a></td>
 				</tr>
 			</table>
 		`;
 
 		loadPluginScript( 'assets/js/bulk-editor.js' );
 
-		document
-			.querySelector( '.pwbulk-quick-view-trigger' )
-			.dispatchEvent(
-				new window.MouseEvent( 'click', { bubbles: true } )
-			);
+		const trigger = document.querySelector( '.pwbulk-quick-view-trigger' );
+		trigger.dispatchEvent(
+			new window.MouseEvent( 'click', { bubbles: true } )
+		);
 
 		expect(
 			document.querySelectorAll( '.pwbulk-quick-view img' )
@@ -685,12 +582,22 @@ describe( 'bulk editor admin script', () => {
 		expect(
 			document.querySelector( '.pwbulk-quick-view__loading' ).textContent
 		).toBe( '<img src=x onerror=alert(1)> Loading' );
+		expect( fetchCalls[ 0 ].url ).toBe(
+			'/wp-json/pwbulk/v1/quick-view/44'
+		);
 
-		finishRequest( 0, {
-			title: 'Safe Title',
-			content: '<strong>Allowed</strong><br>Text',
+		fetchCalls[ 0 ].resolve( {
+			title: '<Unsafe Title>',
+			content: '<strong>Safe heading</strong><br>Body',
 		} );
+		await flushPromises();
 
+		expect(
+			document.querySelector( '.pwbulk-quick-view__title' ).innerHTML
+		).toContain( '&lt;Unsafe Title&gt;' );
+		expect(
+			document.querySelector( '.pwbulk-quick-view__content' ).innerHTML
+		).toBe( '<strong>Safe heading</strong><br>Body' );
 		const closeBtn = document.querySelector( '.pwbulk-quick-view__close' );
 		expect( closeBtn.getAttribute( 'aria-label' ) ).toBe(
 			'Close " onclick="alert(3)'
@@ -698,12 +605,13 @@ describe( 'bulk editor admin script', () => {
 		expect( closeBtn.getAttribute( 'onclick' ) ).toBeNull();
 
 		closeBtn.click();
-		document
-			.querySelector( '.pwbulk-quick-view-trigger' )
-			.dispatchEvent(
-				new window.MouseEvent( 'click', { bubbles: true } )
-			);
-		failRequest( 1 );
+		expect( document.querySelector( '.pwbulk-quick-view-row' ) ).toBeNull();
+
+		trigger.dispatchEvent(
+			new window.MouseEvent( 'click', { bubbles: true } )
+		);
+		fetchCalls[ 1 ].resolve( {}, false, 500 );
+		await flushPromises();
 
 		expect(
 			document.querySelectorAll( '.pwbulk-quick-view script' )
@@ -711,10 +619,83 @@ describe( 'bulk editor admin script', () => {
 		expect(
 			document.querySelector( '.pwbulk-quick-view__error' ).textContent
 		).toBe( '<script>alert(2)</script> Error' );
+	} );
+
+	it( 'supports presswow-ai jQuery triggers without double-saving native events when jQuery is loaded', async () => {
+		const $ = require( 'jquery' );
+		window.jQuery = $;
+
+		document.body.innerHTML = `
+			<table><tr>
+				<td>
+					<textarea
+						class="pwbulk-field pwbulk-field--singleline"
+						data-post-id="99"
+						data-field-key="post_title"
+						data-field-type="post_field"
+						data-character-recommendations='{"green":[[10,60]]}'
+					>Old Title</textarea>
+					<div class="pwbulk-field__extras">
+						<span class="pwbulk-character-recommendation">
+							<span class="pwbulk-character-recommendation__current">9</span>/60
+						</span>
+					</div>
+				</td>
+				<td>
+					<select class="pwbulk-field" data-post-id="99" data-field-key="post_status" data-field-type="post_field">
+						<option value="draft" selected>Draft</option>
+						<option value="publish">Published</option>
+					</select>
+				</td>
+			</tr></table>
+		`;
+
+		loadPluginScript( 'assets/js/bulk-editor.js' );
+
+		const textarea = document.querySelector( 'textarea.pwbulk-field' );
+		const select = document.querySelector( 'select.pwbulk-field' );
+
+		// Synthetic jQuery fill (presswow-ai pattern) saves once and updates char counter.
+		$( textarea )
+			.val( 'AI Generated Title' )
+			.trigger( 'change' )
+			.trigger( 'blur' );
+
 		expect(
-			document
-				.querySelector( '.pwbulk-quick-view__close' )
-				.getAttribute( 'aria-label' )
-		).toBe( 'Close " onclick="alert(3)' );
+			document.querySelector(
+				'.pwbulk-character-recommendation__current'
+			).textContent
+		).toBe( '18' );
+		expect( fetchCalls ).toHaveLength( 1 );
+		expect( JSON.parse( fetchCalls[ 0 ].options.body ) ).toEqual( {
+			post_id: 99,
+			field_key: 'post_title',
+			field_type: 'post_field',
+			value: 'AI Generated Title',
+		} );
+		fetchCalls[ 0 ].resolve( { success: true } );
+		await flushPromises();
+		expect(
+			textarea
+				.closest( 'td' )
+				.classList.contains( 'pwbulk-field--success' )
+		).toBe( true );
+
+		// Synthetic jQuery change on select also saves once.
+		$( select ).val( 'publish' ).trigger( 'change' );
+		expect( fetchCalls ).toHaveLength( 2 );
+		fetchCalls[ 1 ].resolve( { success: true } );
+		await flushPromises();
+
+		// Native browser blur/change must NOT double-save when window.jQuery is present.
+		textarea.value = 'Native Edit Title';
+		textarea.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
+		expect( fetchCalls ).toHaveLength( 3 );
+		fetchCalls[ 2 ].resolve( { success: true } );
+		await flushPromises();
+
+		select.value = 'draft';
+		select.dispatchEvent( new Event( 'change', { bubbles: true } ) );
+		expect( fetchCalls ).toHaveLength( 4 );
 	} );
 } );
