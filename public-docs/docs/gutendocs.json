@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "siteTitle": "PressWOW Bulk Edit Docs",
+  "siteTagline": "Documentation for PressWOW Bulk Edit",
+  "siteUrl": "https://plugins.presswow.com/docs/bulkedit/",
+  "theme": "presswow-docs",
+  "postTypes": {
+    "pages": {
+      "titlePattern": "%title% (| %parent%) | %site-title%"
+    }
+  },
+  "defaults": {
+    "feed": true
+  }
+}
