@@ -689,7 +689,14 @@ describe( 'bulk editor vanilla admin script', () => {
 
 		// Native browser blur/change must NOT double-save when window.jQuery is present.
 		textarea.value = 'Native Edit Title';
-		textarea.dispatchEvent( new Event( 'blur', { bubbles: true } ) );
+		for ( const type of [ 'input', 'change', 'blur' ] ) {
+			textarea.dispatchEvent( new Event( type, { bubbles: true } ) );
+		}
+		expect(
+			document.querySelector(
+				'.pwbulk-character-recommendation__current'
+			).textContent
+		).toBe( '17' );
 		expect( fetchCalls ).toHaveLength( 3 );
 		fetchCalls[ 2 ].resolve( { success: true } );
 		await flushPromises();

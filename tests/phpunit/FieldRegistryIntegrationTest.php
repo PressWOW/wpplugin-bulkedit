@@ -124,4 +124,36 @@ final class FieldRegistryIntegrationTest extends WP_UnitTestCase {
 		}
 		self::assertNull( $this->registry->get_field( 'post', '_thumbnail', 'display' ) );
 	}
+
+	public function test_custom_field_filter_preserves_presswow_ai_metadata_keys(): void {
+		$filter = static function ( array $fields ): array {
+			$fields[] = array(
+				'name'           => 'AI Summary',
+				'key'            => '_pwbulk_ai_summary',
+				'type'           => 'textarea',
+				'field_type'     => 'meta',
+				'default'        => false,
+				'ai'             => true,
+				'ai_prompt'      => 'Write a short summary.',
+				'ai_prompt_file' => '/plugins/my-plugin/prompts/summary.md',
+				'ai_skills'      => array( 'brand-guidelines', 'seo-copy' ),
+			);
+
+			return $fields;
+		};
+
+		add_filter( 'pwbulk_register_fields', $filter );
+
+		try {
+			$field = $this->registry->get_field( 'post', '_pwbulk_ai_summary', 'meta' );
+		} finally {
+			remove_filter( 'pwbulk_register_fields', $filter );
+		}
+
+		self::assertIsArray( $field );
+		self::assertTrue( $field['ai'] ?? false );
+		self::assertSame( 'Write a short summary.', $field['ai_prompt'] ?? null );
+		self::assertSame( '/plugins/my-plugin/prompts/summary.md', $field['ai_prompt_file'] ?? null );
+		self::assertSame( array( 'brand-guidelines', 'seo-copy' ), $field['ai_skills'] ?? null );
+	}
 }

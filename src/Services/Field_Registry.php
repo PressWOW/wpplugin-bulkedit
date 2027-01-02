@@ -17,7 +17,7 @@ use WP_Taxonomy;
  *
  * @phpstan-type CharacterRecommendationRule array{operator?: string, value?: int|string, min?: int|string, max?: int|string}
  * @phpstan-type CharacterRecommendations array{optimal?: string|array{label?: string}, buckets?: array<string, array<int, CharacterRecommendationRule>>}
- * @phpstan-type FieldDefinition array{name: string, key: string, type: string, field_type: string, default: bool, post_types?: array<int, string>, exclude_post_types?: array<int, string>, options?: array<int|string, string>, operations?: array<int, string>, empty_label?: string, validate?: callable, character_recommendations?: CharacterRecommendations}
+ * @phpstan-type FieldDefinition array{name: string, key: string, type: string, field_type: string, default: bool, post_types?: array<int, string>, exclude_post_types?: array<int, string>, options?: array<int|string, string>, operations?: array<int, string>, empty_label?: string, validate?: callable, character_recommendations?: CharacterRecommendations, ai?: bool, ai_prompt?: string, ai_prompt_file?: string, ai_skills?: array<int, string>}
  */
 final class Field_Registry {
 

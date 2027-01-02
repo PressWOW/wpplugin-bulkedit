@@ -69,12 +69,16 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 
 		$filter = static function ( array $fields ): array {
 			$fields[] = array(
-				'name'       => 'Custom Meta',
-				'key'        => '_pwbulk_custom',
-				'type'       => 'text',
-				'field_type' => 'meta',
-				'default'    => false,
-				'validate'   => static fn(): bool => true,
+				'name'           => 'Custom Meta',
+				'key'            => '_pwbulk_custom',
+				'type'           => 'text',
+				'field_type'     => 'meta',
+				'default'        => false,
+				'validate'       => static fn(): bool => true,
+				'ai'             => true,
+				'ai_prompt'      => 'Write a tagline.',
+				'ai_prompt_file' => '/plugins/my-plugin/prompts/tagline.md',
+				'ai_skills'      => array( 'brand-guidelines' ),
 			);
 
 			return $fields;
@@ -92,9 +96,19 @@ final class AbilitiesAndEntityActionsIntegrationTest extends WP_UnitTestCase {
 		self::assertSame( 'post', $result['post_type'] );
 		self::assertNotEmpty( $result['fields'] );
 
+		$custom_field = null;
 		foreach ( $result['fields'] as $field ) {
 			self::assertArrayNotHasKey( 'validate', $field );
+			if ( '_pwbulk_custom' === ( $field['key'] ?? '' ) ) {
+				$custom_field = $field;
+			}
 		}
+
+		self::assertIsArray( $custom_field );
+		self::assertTrue( $custom_field['ai'] ?? false );
+		self::assertSame( 'Write a tagline.', $custom_field['ai_prompt'] ?? null );
+		self::assertSame( '/plugins/my-plugin/prompts/tagline.md', $custom_field['ai_prompt_file'] ?? null );
+		self::assertSame( array( 'brand-guidelines' ), $custom_field['ai_skills'] ?? null );
 	}
 
 	public function test_update_field_ability_checks_per_post_permissions_and_persists_changes(): void {

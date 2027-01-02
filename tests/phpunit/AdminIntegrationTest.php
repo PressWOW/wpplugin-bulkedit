@@ -202,7 +202,17 @@ final class AdminIntegrationTest extends WP_UnitTestCase {
 
 	public function test_editor_page_renders_supported_field_controls_and_pwbulk_after_field_input_action(): void {
 		$meta_defs = array(
-			array( 'name' => 'Meta Text', 'key' => '_m_text', 'type' => 'text', 'field_type' => 'meta', 'default' => true ),
+			array(
+				'name'           => 'Meta Text',
+				'key'            => '_m_text',
+				'type'           => 'text',
+				'field_type'     => 'meta',
+				'default'        => true,
+				'ai'             => true,
+				'ai_prompt'      => 'Generate headline.',
+				'ai_prompt_file' => '/plugins/my-plugin/prompts/headline.md',
+				'ai_skills'      => array( 'brand-guidelines' ),
+			),
 			array( 'name' => 'Meta Area', 'key' => '_m_area', 'type' => 'textarea', 'field_type' => 'meta', 'default' => true ),
 			array( 'name' => 'Meta Num', 'key' => '_m_num', 'type' => 'number', 'field_type' => 'meta', 'default' => true ),
 			array( 'name' => 'Meta Date', 'key' => '_m_date', 'type' => 'date', 'field_type' => 'meta', 'default' => true ),
@@ -240,9 +250,13 @@ final class AdminIntegrationTest extends WP_UnitTestCase {
 
 		$fields_filter = static fn( array $fields ): array => array_merge( $fields, $meta_defs );
 		$fired_keys    = array();
-		$after_action  = static function ( WP_Post $post, array $field ) use ( &$fired_keys, $post_id ): void {
+		$ai_field_seen = null;
+		$after_action  = static function ( WP_Post $post, array $field ) use ( &$fired_keys, &$ai_field_seen, $post_id ): void {
 			self::assertSame( $post_id, $post->ID );
 			$fired_keys[] = $field['field_type'] . ':' . $field['key'];
+			if ( '_m_text' === $field['key'] ) {
+				$ai_field_seen = $field;
+			}
 			printf( '<span class="pwbulk-after-hook" data-hook-key="%s"></span>', esc_attr( (string) $field['key'] ) );
 		};
 
@@ -300,6 +314,11 @@ final class AdminIntegrationTest extends WP_UnitTestCase {
 		self::assertStringNotContainsString( 'data-hook-key="_m_check"', $html );
 		self::assertStringNotContainsString( 'data-hook-key="_m_select"', $html );
 		self::assertStringNotContainsString( 'data-hook-key="category"', $html );
+		self::assertIsArray( $ai_field_seen );
+		self::assertTrue( $ai_field_seen['ai'] ?? false );
+		self::assertSame( 'Generate headline.', $ai_field_seen['ai_prompt'] ?? null );
+		self::assertSame( '/plugins/my-plugin/prompts/headline.md', $ai_field_seen['ai_prompt_file'] ?? null );
+		self::assertSame( array( 'brand-guidelines' ), $ai_field_seen['ai_skills'] ?? null );
 	}
 
 	public function test_editor_table_renderer_hides_publish_statuses_without_publish_posts_cap(): void {

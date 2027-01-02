@@ -60,7 +60,8 @@ The following table lists every supported key in a field definition array.
 | `character_recommendations` | `array` | No | Advisory character-count indicator configuration for `text`, `textarea`, `url`, and `email` fields. Never blocks saves. |
 | `ai` | `bool` | No | Opt-in flag read by PressWOW AI to enable field generation. |
 | `ai_prompt` | `string` | No | Inline prompt read by PressWOW AI when generating field values. |
-| `ai_template_path` | `string` | No | Slash-prefixed PressWOW AI template path without the `.md` extension. |
+| `ai_prompt_file` | `string` | No | Slash-prefixed PressWOW AI prompt file path relative to `WP_CONTENT_DIR` inside `wp-content/plugins` or `wp-content/themes` (`.md` extension optional). |
+| `ai_skills` | `string[]` | No | List of registered PressWOW AI skill slugs to inject when generating field values. |
 
 ### Validate values before sanitization
 
@@ -177,7 +178,7 @@ add_filter(
 
 ### Example: Register a text field with character recommendations and PressWOW AI metadata
 
-The following code registers a short summary meta field with a `120-160` character recommendation and PressWOW AI template metadata. Replace `myplugin_summary`, `/fields/summary`, and `my-plugin` with your own values.
+The following code registers a short summary meta field with a `120-160` character recommendation and PressWOW AI prompt metadata. Replace `myplugin_summary`, `/plugins/my-plugin/prompts/summary.md`, `brand-guidelines`, and `my-plugin` with your own values.
 
 ```php title="register-text-field-recommendations.php"
 add_filter(
@@ -206,7 +207,8 @@ add_filter(
 				),
 			),
 			'ai'                        => true,
-			'ai_template_path'          => '/fields/summary',
+			'ai_prompt_file'            => '/plugins/my-plugin/prompts/summary.md',
+			'ai_skills'                 => array( 'brand-guidelines' ),
 		);
 
 		return $fields;

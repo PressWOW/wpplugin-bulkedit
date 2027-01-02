@@ -6,7 +6,7 @@ Install dependencies with `pnpm install --frozen-lockfile` using pnpm 12.30.1. R
 
 - `composer test:unit` runs `qa/phpunittests` without WordPress. `Plugin_Structure_Test` checks the release exclusion and smoke-tests boot constants, kernel hooks and the absence of lifecycle callbacks. `MultiLanguage_Language_Source_Test` isolates language selection and query scopes with provider stubs. The workspace root tests the shared kernel and Console updater.
 - `composer test:integration` runs `tests/phpunit` in WordPress. It covers field registration, query limits, editor state, permissions, validation, persistence, REST, Abilities and DataViews.
-- `pnpm run test:js` runs Jest against both editor and entity action scripts. Jest uses the real `jquery` devDependency to reproduce `presswow-ai` synthetic events and verify that native events save only once. The editor also runs without jQuery.
+- `pnpm run test:js` runs Jest against both editor and entity action scripts. Jest uses the real `jquery` devDependency to verify both the jQuery synthetic-event compatibility bridge and native `input`/`change`/`blur` dispatches (such as `presswow-ai`) save only once. The editor also runs without jQuery.
 - `pnpm run test:e2e` runs Playwright against `.wp-env.test.json`. The test-only mu-plugin in `tests/e2e/mu-plugins` registers fixture fields and `POST /pwbulk-test/v1/reset`. This route requires `manage_options` and permanently deletes posts, pages, attachments, tags, non-default categories and non-administrator users. Use it only in the disposable test environment.
 
 ## Multilingual Provider Feature Matrix

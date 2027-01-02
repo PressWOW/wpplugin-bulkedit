@@ -40,7 +40,8 @@ Register only stored post meta keys (`field_type => 'meta'`) holding scalars or 
 | `character_recommendations` | `array` | No | Advisory length indicator for text-like fields (never blocks saves) |
 | `ai` | `bool` | No | Opt-in flag read by PressWOW AI |
 | `ai_prompt` | `string` | No | Inline prompt read by PressWOW AI |
-| `ai_template_path` | `string` | No | Slash-prefixed PressWOW AI template path without `.md` |
+| `ai_prompt_file` | `string` | No | Slash-prefixed PressWOW AI prompt file path relative to `WP_CONTENT_DIR` inside `wp-content/plugins` or `wp-content/themes` (`.md` optional) |
+| `ai_skills` | `string[]` | No | Registered PressWOW AI skill slugs to inject during field generation |
 
 For `select` and `multi_select`, a non-empty `options` map restricts values to its keys. Unknown values return `invalid_option`.
 
